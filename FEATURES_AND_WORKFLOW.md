@@ -6,6 +6,7 @@ Pulse is a live clinic queue with patient check-in, a PIN-protected staff consol
 
 - Check in with a name and optional phone number; receive a daily token and live status.
 - See the number of waiting patients ahead and a wait range based on completed visits. The forecast uses recent visits from the same hour when there is enough history, otherwise recent clinic history. With no history, the app does not invent an estimate.
+- When this ticket is called, see a prominent, dismissible **“It’s your turn!”** popup telling you to come to the front desk. It is based on the patient’s ticket-specific live update and also appears if the patient opens the dashboard while already called. The in-app popup requires the dashboard to be open and connected; it is separate from the optional leave-time push alert.
 - Select a travel time and opt in to a browser push alert for when it is time to leave. This feature is available only when the clinic has configured VAPID push keys and the browser supports push notifications.
 - Mark that you are running late once. The clinic's configured queue shift moves the ticket back without deleting or skipping it.
 - Keep the ticket on the same browser across refreshes, or check in from the QR code on the front-desk dashboard.
@@ -54,6 +55,8 @@ The schema includes a partial unique index for one called patient per queue, an 
 | `/display` — waiting-room screen | Current token, next token, waiting count, connection state, and optional spoken call announcements. It never receives patient names or phone numbers. |
 
 The dashboard is a single React page with section links for Patient, Queue, Staff Desk, and TV Display. Its layout switches to two columns on tablet-sized screens and a single column on narrow phones. The display is a separate route with its own layout.
+
+The patient call-up popup is triggered by the current ticket’s `ticket:update` event, or by the ticket status loaded on page open. Other patients do not receive it because each browser subscribes only to its own ticket room. It clears when that ticket leaves the called state or the patient dismisses it.
 
 ### Application architecture
 

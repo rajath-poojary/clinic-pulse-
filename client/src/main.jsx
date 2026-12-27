@@ -250,6 +250,7 @@ function PatientDisplay() {
 function App() {
   const [tokenId, setTokenId] = useState(localStorage.getItem('token'))
   const [ticket, setTicket] = useState(null)
+  const [callAlert, setCallAlert] = useState(null)
   const [queue, setQueue] = useState(EMPTY_QUEUE)
   const [pin, setPin] = useState('')
   const [pinInput, setPinInput] = useState('')
@@ -272,6 +273,7 @@ function App() {
   const [outbox, setOutbox] = useState([])
   const [syncingActions, setSyncingActions] = useState(false)
   const syncing = useRef(false)
+  const alertedCallTicket = useRef(null)
   const loadQueue = useCallback(async () => {
     if (!pin) return
     try {
@@ -299,7 +301,21 @@ function App() {
     localStorage.removeItem('token')
     setTokenId(null)
     setTicket(null)
+    setCallAlert(null)
+    alertedCallTicket.current = null
     setNotice('Ready for the next visit.')
+  }, [])
+
+  const updateCallAlert = useCallback(data => {
+    if (data.status === 'called') {
+      if (alertedCallTicket.current !== data.id) {
+        alertedCallTicket.current = data.id
+        setCallAlert({ number: data.number })
+      }
+    } else if (alertedCallTicket.current === data.id) {
+      alertedCallTicket.current = null
+      setCallAlert(null)
+    }
   }, [])
 
   const flushOutbox = useCallback(async () => {
@@ -398,12 +414,13 @@ function App() {
         setError('')
         return
       }
+      updateCallAlert(data)
       setTicket(data)
       setError('')
     }
     socket.on('ticket:update', receiveTicket)
     return () => socket.off('ticket:update', receiveTicket)
-  }, [clearTicket, staffAuthorized, tokenId])
+  }, [clearTicket, staffAuthorized, tokenId, updateCallAlert])
 
   useEffect(() => {
     if (!tokenId) {
@@ -418,7 +435,10 @@ function App() {
       .then(data => {
         if (!active) return
         if (staffAuthorized && data.status === 'done') clearTicket()
-        else setTicket(data)
+        else {
+          updateCallAlert(data)
+          setTicket(data)
+        }
         setError('')
       })
       .catch(loadError => {
@@ -435,7 +455,7 @@ function App() {
       active = false
       socket.off('connect', subscribe)
     }
-  }, [clearTicket, staffAuthorized, tokenId])
+  }, [clearTicket, staffAuthorized, tokenId, updateCallAlert])
 
   useEffect(() => {
     if (!pin) return undefined
@@ -662,6 +682,14 @@ function App() {
       : 'Resolve or discard this action before continuing.'
 
   return <div className="app-shell">
+    {callAlert && <aside className="turn-alert" role="alert" aria-atomic="true">
+      <div className="turn-alert-top"><span>YOUR TURN · TOKEN #{callAlert.number}</span>
+        <button className="turn-alert-close" aria-label="Dismiss your turn notification" onClick={() => setCallAlert(null)}>×</button>
+      </div>
+      <strong>It’s your turn!</strong>
+      <p>Your token is being called. Please come to the front desk now.</p>
+      <button className="turn-alert-confirm" onClick={() => setCallAlert(null)}>Got it <span>↗</span></button>
+    </aside>}
     <div className="ambient ambient-one" /><div className="ambient ambient-two" />
     <header className="topbar">
       <a className="brand" href="/" aria-label="Pulse Clinic home">
