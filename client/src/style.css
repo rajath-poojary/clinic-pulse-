@@ -193,8 +193,7 @@ h2 i{font-weight:500;color:var(--lime);font-style:normal}
 .qr-copy .qr-link{font:8px var(--mono);color:#d7dfd2}
 .qr-link i{color:var(--lime);font-style:normal}
 .qr-flower{margin-left:auto;align-self:flex-start;color:#b8c1b2;font-size:14px}
-.leave-alert-fields{margin:2px 0 9px;padding:10px;border:1px solid #ffffff16;border-radius:5px;background:#ffffff05}
-.checkin-form .leave-alert-fields>input{margin-bottom:9px}
+.push-alert-fields{margin:2px 0 9px;padding:10px;border:1px solid #ffffff16;border-radius:5px;background:#ffffff05}
 .push-opt-in{display:flex!important;align-items:center;gap:8px;margin:0!important;color:#bdc6b9!important;font:9px var(--display)!important;letter-spacing:0!important;cursor:pointer}
 .push-opt-in input{width:14px;height:14px;margin:0;accent-color:var(--lime)}
 .push-note{display:block;margin:7px 0 0 22px;color:#89958a;font-size:9px;line-height:1.5}

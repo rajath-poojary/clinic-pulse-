@@ -257,10 +257,8 @@ function App() {
   const [staffAuthorized, setStaffAuthorized] = useState(false)
   const [name, setName] = useState('')
   const [phone, setPhone] = useState('')
-  const [travelMinutes, setTravelMinutes] = useState('')
-  const [pushEnabled, setPushEnabled] = useState(false)
   const [callAlertEnabled, setCallAlertEnabled] = useState(false)
-  const [pushConfig, setPushConfig] = useState({ publicKey: null, maxTravelMinutes: null })
+  const [pushConfig, setPushConfig] = useState({ publicKey: null })
   const [pushConfigLoaded, setPushConfigLoaded] = useState(false)
   const [pushConfigError, setPushConfigError] = useState(false)
   const [joinKey] = useState(() => createCommandId())
@@ -519,15 +517,7 @@ function App() {
     setError('')
     let subscription = null
     let pushIssue = ''
-    const wantsPush = pushEnabled || callAlertEnabled
-    if (pushEnabled) {
-      if (!travelMinutes) {
-        setError('Enter your travel time to enable a leave reminder.')
-        setBusy(false)
-        return
-      }
-    }
-    if (wantsPush) {
+    if (callAlertEnabled) {
       try { subscription = await preparePushSubscription() }
       catch (pushError) { pushIssue = pushError.message }
     }
@@ -535,7 +525,7 @@ function App() {
       const data = await api('/api/tokens', {
         method: 'POST',
         body: JSON.stringify({
-          name, phone, travelMinutes: pushEnabled ? travelMinutes : null, key: joinKey
+          name, phone, key: joinKey
         })
       })
       localStorage.setItem('token', data.id)
@@ -548,16 +538,12 @@ function App() {
           await api(`/api/tokens/${data.id}/push-subscription`, {
             method: 'PUT', body: JSON.stringify({ subscription, callAlert: callAlertEnabled })
           })
-          const alerts = [
-            pushEnabled && 'when it is time to leave',
-            callAlertEnabled && 'when your token is called'
-          ].filter(Boolean)
-          setNotice(`Check-in saved. Browser alerts are enabled ${alerts.join(' and ')}.`)
+          setNotice('Check-in saved. You’ll get a browser alert when your token is called.')
         } catch (subscriptionError) {
           pushIssue = subscriptionError.message
         }
       }
-      if (pushIssue) setError(`Check-in saved, but browser alerts could not be enabled: ${pushIssue}`)
+      if (pushIssue) setError(`Check-in saved, but the call-up alert could not be enabled: ${pushIssue}`)
     } catch (joinError) {
       setError(joinError.message)
     } finally {
@@ -767,10 +753,7 @@ function App() {
             <input id="patient-name" value={name} onChange={event => setName(event.target.value)} placeholder="Enter your name" maxLength="60" required />
             <label htmlFor="patient-phone">PHONE <span>OPTIONAL · FOR THE CARE TEAM</span></label>
             <input id="patient-phone" value={phone} onChange={event => setPhone(event.target.value)} placeholder="Enter phone number" inputMode="tel" maxLength="15" />
-            {pushConfig.publicKey && <div className="leave-alert-fields">
-              <label htmlFor="travel-minutes">TRAVEL TIME IN MINUTES <span>OPTIONAL · FOR LEAVE ALERTS</span></label>
-              <input id="travel-minutes" type="number" min="0" max={pushConfig.maxTravelMinutes} value={travelMinutes} onChange={event => setTravelMinutes(event.target.value)} placeholder="How long does it take you to get here?" />
-              <label className="push-opt-in"><input type="checkbox" checked={pushEnabled} onChange={event => setPushEnabled(event.target.checked)} /> Send me a browser alert when it’s time to leave</label>
+            {pushConfig.publicKey && <div className="push-alert-fields">
               <label className="push-opt-in"><input type="checkbox" checked={callAlertEnabled} onChange={event => setCallAlertEnabled(event.target.checked)} /> Notify me when staff calls my token</label>
               <small className="push-note">Call alerts can arrive while this website is closed, if your browser and device support notifications.</small>
             </div>}

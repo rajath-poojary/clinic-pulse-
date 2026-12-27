@@ -8,7 +8,6 @@ Pulse is a live clinic queue with patient check-in, a PIN-protected staff consol
 - See the number of waiting patients ahead and a wait range based on completed visits. The forecast uses recent visits from the same hour when there is enough history, otherwise recent clinic history. With no history, the app does not invent an estimate.
 - When this ticket is called, see a prominent, dismissible **“It’s your turn!”** popup telling you to come to the front desk. It is based on the patient’s ticket-specific live update and also appears if the patient opens the dashboard while already called.
 - Separately opt in to a browser push notification for when staff calls your token. With browser permission, HTTPS, and clinic VAPID configuration, the notification can arrive while the website is closed. It contains the token number but no patient name or phone number. Without those requirements, the in-app popup still works while the dashboard is open and connected.
-- Select a travel time and optionally opt in to a separate browser push alert for when it is time to leave.
 - Mark that you are running late once. The clinic's configured queue shift moves the ticket back without deleting or skipping it.
 - Keep the ticket on the same browser across refreshes, or check in from the QR code on the front-desk dashboard.
 
@@ -70,7 +69,7 @@ The patient call-up popup is triggered by the current ticket’s `ticket:update`
 
 | Interface | Access and purpose |
 | --- | --- |
-| `POST /api/tokens` | Public check-in; validates name and optional phone/travel time, allocates a daily number transactionally, and returns the same ticket when the request key is retried. |
+| `POST /api/tokens` | Public check-in; validates name and optional phone, allocates a daily number transactionally, and returns the same ticket when the request key is retried. |
 | `GET /api/tokens/:id` | Loads the current status for a ticket ID. |
 | `POST /api/tokens/:id/late` | Applies the one-time late adjustment to a waiting ticket. |
 | `PUT /api/tokens/:id/push-subscription` | Saves a valid browser push subscription and the patient's separate call-alert opt-in when alerts are configured. |
@@ -125,7 +124,7 @@ Push requires HTTPS in real deployments (localhost is allowed for development), 
 node -e "console.log(require('web-push').generateVAPIDKeys())"
 ```
 
-Keep the private key secret. Set `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, and `VAPID_SUBJECT` (a `mailto:` address or site URL) in the server environment before starting it. Without these settings, push opt-ins are not shown. At check-in, patients can independently enable a call-up notification and a leave-time reminder; only the leave-time reminder requires travel time.
+Keep the private key secret. Set `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, and `VAPID_SUBJECT` (a `mailto:` address or site URL) in the server environment before starting it. Without these settings, the call-up push opt-in is not shown. At check-in, patients can opt in to a call-up notification; no travel-time input is required.
 
 For laptop-only local testing on `http://localhost`, [start-local.ps1](./server/start-local.ps1) creates and reuses an ignored development key pair. Use real VAPID settings and HTTPS for deployment; the local key pair does not make an HTTP LAN address secure for phones.
 
@@ -140,7 +139,7 @@ For laptop-only local testing on `http://localhost`, [start-local.ps1](./server/
 | `CLINIC_TIMEZONE` | `UTC` in development | IANA timezone for daily queues, forecasts, and displayed clinic time; required in production |
 | `NODE_ENV` | `development` | Set to `production` for deployment; enables production configuration checks |
 | `PORT` | `3000` | HTTP port |
-| `MAX_TRAVEL_MINUTES` | `720` | Upper bound for patient travel-time input |
+| `MAX_TRAVEL_MINUTES` | `720` | Upper bound for travel-time values sent by legacy API clients; not shown in the patient check-in UI |
 | `LATE_QUEUE_SHIFT` | `3` | Number of queue places to move a late ticket back |
 | `FORECAST_HOURLY_MIN_SAMPLES` | `5` | Same-hour history required before using hourly estimates |
 | `PIN_FAILURE_LIMIT` | `5` | Failed PIN attempts before lockout |

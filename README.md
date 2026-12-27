@@ -15,7 +15,7 @@ $env:CLINIC_TIMEZONE = "Asia/Kolkata"
 npm start
 ```
 
-Open [http://localhost:3000](http://localhost:3000). The dashboard combines patient check-in, live ticket status, and PIN-protected staff controls. Staff can view submitted contact details, call or skip patients, and assign or clear high-priority status. There is also a token-only TV display at `/display`, a configurable rush-hour simulator, historical wait ranges, late-arrival handling, offline staff-action queuing, and optional browser push alerts for leave time or when a token is called.
+Open [http://localhost:3000](http://localhost:3000). The dashboard combines patient check-in, live ticket status, and PIN-protected staff controls. Staff can view submitted contact details, call or skip patients, and assign or clear high-priority status. There is also a token-only TV display at `/display`, a configurable rush-hour simulator, historical wait ranges, late-arrival handling, offline staff-action queuing, and optional browser push alerts when a token is called.
 
 ### Background notifications on the laptop
 
