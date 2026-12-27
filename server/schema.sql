@@ -36,6 +36,10 @@ ALTER TABLE tokens ADD COLUMN IF NOT EXISTS priority INT NOT NULL DEFAULT 0;
 ALTER TABLE tokens ADD COLUMN IF NOT EXISTS request_key TEXT UNIQUE;
 ALTER TABLE tokens ADD COLUMN IF NOT EXISTS walk_in BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE tokens ADD COLUMN IF NOT EXISTS deferred_positions INT NOT NULL DEFAULT 0;
+ALTER TABLE tokens ADD COLUMN IF NOT EXISTS queue_position BIGINT;
+UPDATE tokens SET queue_position=number+deferred_positions WHERE queue_position IS NULL;
+ALTER TABLE tokens ALTER COLUMN queue_position SET DEFAULT 0;
+ALTER TABLE tokens ALTER COLUMN queue_position SET NOT NULL;
 ALTER TABLE tokens ADD COLUMN IF NOT EXISTS late_used BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE tokens ADD COLUMN IF NOT EXISTS travel_minutes INT;
 ALTER TABLE tokens ADD COLUMN IF NOT EXISTS push_subscription JSONB;
@@ -47,7 +51,9 @@ ALTER TABLE tokens ADD COLUMN IF NOT EXISTS estimate_max INT;
 ALTER TABLE tokens ADD COLUMN IF NOT EXISTS actual_wait_minutes NUMERIC;
 CREATE UNIQUE INDEX IF NOT EXISTS one_called ON tokens(queue_id) WHERE status='called';
 DROP INDEX IF EXISTS waiting_order;
-CREATE INDEX IF NOT EXISTS waiting_order_with_late ON tokens(queue_id,priority DESC,(number+deferred_positions),number DESC) WHERE status='waiting';
+DROP INDEX IF EXISTS waiting_order_with_late;
+CREATE INDEX IF NOT EXISTS waiting_order_with_queue_position
+  ON tokens(queue_id,priority DESC,queue_position,number DESC) WHERE status='waiting';
 CREATE INDEX IF NOT EXISTS completed_visits_by_queue ON tokens(queue_id,done_at DESC) WHERE status='done';
 CREATE INDEX IF NOT EXISTS subscribed_waiting_tokens ON tokens(queue_id,created_at) WHERE status='waiting' AND push_subscription IS NOT NULL;
 CREATE INDEX IF NOT EXISTS pending_call_alerts ON tokens(queue_id) WHERE status='called'

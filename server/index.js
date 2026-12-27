@@ -164,10 +164,14 @@ async function createToken({ name, phone, requestKey, travelMinutes = null, walk
     }
     const { rows: counterRows } = await connection.query(
       'UPDATE queues SET last_token=last_token+1 WHERE id=$1 RETURNING last_token', [queueId])
+    const { rows: positionRows } = await connection.query(
+      `SELECT COALESCE(MAX(queue_position),0)+1 AS queue_position
+       FROM tokens WHERE queue_id=$1 AND status IN ('waiting','called')`, [queueId])
     const { rows } = await connection.query(
-      `INSERT INTO tokens(queue_id,number,name,phone,request_key,travel_minutes,walk_in)
-       VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id,number`,
-      [queueId, counterRows[0].last_token, name, phone || null, requestKey, travelMinutes, walkIn])
+      `INSERT INTO tokens(queue_id,number,name,phone,request_key,travel_minutes,walk_in,queue_position)
+       VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id,number`,
+      [queueId, counterRows[0].last_token, name, phone || null, requestKey,
+        travelMinutes, walkIn, positionRows[0].queue_position])
     return { token: rows[0], queueId }
   })
 }
@@ -254,7 +258,9 @@ async function buildSnapshot(queueId) {
           estimate_min,estimate_max,created_at,called_at
        FROM tokens WHERE queue_id=$1 AND status IN ('waiting','called','skipped')
        ORDER BY CASE WHEN status='called' THEN 0 WHEN status='waiting' THEN 1 ELSE 2 END,
-         priority DESC,(number+deferred_positions),number DESC`, [queueId]),
+         priority DESC,
+         CASE WHEN status='skipped' THEN number+deferred_positions ELSE queue_position END,
+         number DESC`, [queueId]),
     visitProfile(),
     db.query('SELECT date::text AS date,batch_number AS batch FROM queues WHERE id=$1', [queueId])
   ])
@@ -557,14 +563,45 @@ app.post('/api/tokens/:id/cancel', route(async (req, res) => {
 
 app.post('/api/tokens/:id/late', route(async (req, res) => {
   if (!validUuid(req.params.id)) throw new HttpError(404, 'Token not found.')
-  const { rows } = await db.query(
-    `UPDATE tokens t SET late_used=TRUE,deferred_positions=$1
-     FROM queues q WHERE q.id=t.queue_id AND q.clinic_id=$2 AND q.date=clinic_current_date($2)
-       AND q.batch_number=clinic_current_batch($2)
-       AND t.id=$3 AND t.status='waiting' AND t.late_used=FALSE
-     RETURNING t.queue_id`, [LATE_QUEUE_SHIFT, CLINIC_ID, req.params.id])
-  if (!rows[0]) throw new HttpError(409, 'This ticket can no longer be moved back.', 'LATE_UNAVAILABLE')
-  await publishSnapshot(rows[0].queue_id, [req.params.id])
+  const result = await tx(async connection => {
+    const { rows: queueRows } = await connection.query(
+      `SELECT q.id FROM queues q
+       WHERE q.clinic_id=$1 AND q.date=clinic_current_date($1)
+         AND q.batch_number=clinic_current_batch($1)`, [CLINIC_ID])
+    const queueId = queueRows[0]?.id
+    if (!queueId) {
+      throw new HttpError(409, 'This ticket can no longer be moved back.', 'LATE_UNAVAILABLE')
+    }
+    await connection.query('SELECT id FROM queues WHERE id=$1 FOR UPDATE', [queueId])
+    const { rows: waiting } = await connection.query(
+      `SELECT id,priority,queue_position,late_used
+       FROM tokens WHERE queue_id=$1 AND status='waiting'
+       ORDER BY priority DESC,queue_position ASC,number DESC FOR UPDATE`, [queueId])
+    const patientIndex = waiting.findIndex(token => token.id === req.params.id)
+    if (patientIndex < 0 || waiting[patientIndex].late_used) {
+      throw new HttpError(409, 'This ticket can no longer be moved back.', 'LATE_UNAVAILABLE')
+    }
+
+    const priority = waiting[patientIndex].priority
+    const priorityGroup = waiting.filter(token => token.priority === priority)
+    const groupIndex = priorityGroup.findIndex(token => token.id === req.params.id)
+    const movedIndex = Math.min(groupIndex + LATE_QUEUE_SHIFT, priorityGroup.length - 1)
+    if (movedIndex > groupIndex) {
+      const [patient] = priorityGroup.splice(groupIndex, 1)
+      priorityGroup.splice(movedIndex, 0, patient)
+      const firstGroupIndex = waiting.findIndex(token => token.priority === priority)
+      waiting.splice(firstGroupIndex, priorityGroup.length, ...priorityGroup)
+    }
+    for (let index = 0; index < waiting.length; index += 1) {
+      await connection.query(
+        'UPDATE tokens SET queue_position=$2 WHERE id=$1', [waiting[index].id, index + 1])
+    }
+    await connection.query(
+      'UPDATE tokens SET late_used=TRUE,deferred_positions=$1 WHERE id=$2',
+      [LATE_QUEUE_SHIFT, req.params.id])
+    return { queueId }
+  })
+  await publishSnapshot(result.queueId, [req.params.id])
   res.json({ ok: true, movedBack: LATE_QUEUE_SHIFT })
 }))
 
@@ -889,7 +926,7 @@ app.post('/api/staff/:action(next|skip|complete|recall)', staff, route(async (re
     if (action !== 'complete') {
       const { rows: nextRows } = await connection.query(
         `SELECT id FROM tokens WHERE queue_id=$1 AND status='waiting'
-         ORDER BY priority DESC,(number+deferred_positions),number DESC LIMIT 1 FOR UPDATE`, [queueId])
+         ORDER BY priority DESC,queue_position ASC,number DESC LIMIT 1 FOR UPDATE`, [queueId])
       nextId = nextRows[0]?.id ?? null
       if (nextId) {
         await connection.query(

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'pulse-clinic-shell-v3'
+const CACHE_NAME = 'pulse-clinic-shell-v5'
 
 self.addEventListener('install', event => {
   event.waitUntil((async () => {

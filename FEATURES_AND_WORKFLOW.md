@@ -1,6 +1,6 @@
 # Pulse Clinic Queue — Features and Workflow
 
-Pulse is a live clinic queue with patient check-in, a PIN-protected staff console, and a token-only waiting-room display. Queue contents come from check-ins stored in PostgreSQL; the rush-hour simulator is the only feature that generates sample arrivals, and it runs locally in the browser without changing live data.
+Pulse is a live clinic queue with patient check-in, a PIN-protected staff console, and a token-only waiting-room display. Queue contents come from check-ins stored in PostgreSQL; the app does not preload or generate sample patient records.
 
 ## Recent feature updates
 
@@ -27,6 +27,8 @@ Pulse is a live clinic queue with patient check-in, a PIN-protected staff consol
 
 Open `/staff` and unlock the console with the configured staff passphrase. Staff can see patient names and optional phone numbers, search the waiting list, add walk-ins with optional phone numbers, call the next patient, finish the current visit without automatically calling another patient, skip or recall the current patient, undo a skip from today, and set or clear high-priority status. Walk-ins use the same transactional daily token counter and idempotent retry key as public check-ins. After finishing, the completed ticket clears from the staff console; the patient’s device keeps its completion confirmation, and the record remains saved for history. If another patient is waiting, **Call next patient** becomes available so staff can start that visit explicitly. On phones, use the **QUEUE** header link to jump directly to the waiting list. New check-ins remain in the waiting queue while another patient is being seen. Priority is a queue flag, not an automated medical assessment or an assignment to a particular staff member.
 
+The staff-only **Queue Lab** compares first-in, first-out and priority-first wait estimates using its simulation settings, optional seed, and available completed-visit history. It runs entirely in the browser and never creates clinic tokens or patient records.
+
 The PIN-protected **Daily report** lets staff select a clinic-local date and review check-ins, completed, skipped, cancelled, active, walk-in and priority totals, average wait, average completed-visit time, and busiest hour. Averages and busiest hour show “No data” when there are no qualifying visits/check-ins. The regular report CSV and print/PDF view contain token numbers and operational timestamps only—never names or phone numbers—and include the batch number so repeated token numbers are distinguishable. CSV token rows are ordered by check-in time across batches, and timestamps use `CLINIC_TIMEZONE`. The PIN-protected **Reset active queue** button is available any time: it downloads a formatted Excel workbook for the current batch, retains that batch for history, and starts the next batch on the same clinic date with token numbering reset to #1. The workbook keeps phone numbers as text and timestamps readable in clinic-local time. The end-of-batch action uses a command ID and expected date/batch check; a retry regenerates the same batch workbook without resetting twice. The Daily report screen continues to aggregate all batches from the selected date. Connected patient, staff, and display screens switch to the new empty batch. The dashboard and report refresh as the live queue changes. Staff, display, and individual patient updates use separate clinic-scoped rooms; public display messages contain token numbers only.
 
 ### Safe queue actions
@@ -41,11 +43,7 @@ When the network drops, staff actions are saved in browser IndexedDB and shown a
 
 ## Waiting-room TV and voice
 
-Open `/display` on the waiting-room screen. It shows the current and next token numbers without patient names or contact details, and announces a newly called token using the browser's speech synthesis when enabled. The display uses its own clinic room and receives updates without reloading.
-
-## Rush-hour simulator
-
-Staff can compare first-in/first-out with priority-first triage using a configurable number of simulated arrivals, arrival rate, priority share, service-time bounds, and optional random seed. Results include average and longest waits. Simulated people are generated in memory and never appear in the clinic queue or database.
+Open `/display` on the waiting-room screen. It shows the current and next token numbers without patient names or contact details. Enabling voice announcements immediately speaks the current token or confirms voice is on when no patient is being called; later calls are announced using the browser's speech synthesis. Playback errors are shown on the display. The display uses its own clinic room and receives updates without reloading.
 
 ## Queue and estimate workflow
 
@@ -59,15 +57,17 @@ The schema includes a partial unique index for one called patient per queue, an 
 
 ## Screens and implementation reference
 
+The visual direction, palette, layout, and motion details are documented in [UI_DESIGN.md](./UI_DESIGN.md).
+
 ### Screens and controls
 
 | Screen | What it provides |
 | --- | --- |
-| `/` — patient check-in | Check-in form or personal ticket, status, queue position, call-up popup, and live public “now serving” summary. No staff queue, simulator, or staff controls are rendered. |
-| `/staff` — staff console | PIN-protected live patient queue and search, queue actions, walk-in check-in, priority controls, daily report and private exports, metrics, check-in QR code, and queue simulator. No patient check-in form is rendered. |
+| `/` — patient check-in | Check-in form or personal ticket, status, queue position, call-up popup, and live public “now serving” summary. No staff queue or staff controls are rendered. |
+| `/staff` — staff console | PIN-protected current-patient and queue controls, live patient queue and search, queue actions, walk-in check-in, priority controls, Queue Lab simulation, daily report and private exports, metrics, and check-in QR code. Queue reset is separate from the operations grid. No patient check-in form is rendered. |
 | `/display` — waiting-room screen | Current token, next token, waiting count, connection state, and optional spoken call announcements. It never receives patient names or phone numbers. |
 
-The React client serves separate patient (`/`) and staff (`/staff`) routes, plus the TV display (`/display`). The patient page links to the staff login without rendering staff queue data or controls. The staff page links back to patient check-in and contains queue, team, and simulator sections. Layouts switch to two columns on tablet-sized screens and a single column on narrow phones.
+The React client serves separate patient (`/`) and staff (`/staff`) routes, plus the TV display (`/display`). The patient page links to the staff login without rendering staff queue data or controls. The staff page links back to patient check-in and contains queue, team, and reporting sections. Layouts switch to two columns on tablet-sized screens and a single column on narrow phones.
 
 The patient call-up popup is triggered by the current ticket’s `ticket:update` event, a `ticket:recall` event, or by the ticket status loaded on page open. Other patients do not receive it because each browser subscribes only to its own ticket room. It clears when that ticket leaves the called state or the patient dismisses it. Push call-up alerts are sent by the server to the opted-in browser subscription when staff calls or recalls the ticket; the service worker displays the notification even if the site is closed.
 
@@ -76,7 +76,7 @@ The patient call-up popup is triggered by the current ticket’s `ticket:update`
 - **Client:** React 18 and Vite build the browser app. The production bundle is served by the Express server. Socket.IO supplies live queue, ticket, and display updates.
 - **Server:** Express handles HTTP routes, validation, staff PIN checks, push scheduling, and queue commands. PostgreSQL is the source of truth; the server builds queue snapshots from stored records.
 - **Database:** `clinics` identifies a clinic; `queues` holds a token counter for each clinic, date, and active batch; `tokens` stores each check-in, status, priority, walk-in flag, wait estimates, and optional alert subscription and delivery state; `staff_commands` records command IDs and results for safe retries. Schema setup runs at server startup and migrates existing databases, including the token status constraint and per-date batch uniqueness.
-- **No preloaded patients:** Real queue entries are created by patient check-in and stored in PostgreSQL. The rush-hour simulator creates generated patients only in browser memory.
+- **No preloaded patients:** Real queue entries are created by patient check-in and stored in PostgreSQL.
 
 ### HTTP and live-update interfaces
 
@@ -112,7 +112,7 @@ Socket.IO uses separate clinic-scoped rooms for staff and display updates, plus 
 
 The server samples up to 500 completed visits from the previous 30 days. When the configured minimum number of visits for the current hour is available, it uses that hour’s history; otherwise it uses recent clinic history. The lower and upper wait range use the 25th and 75th percentiles of visit duration multiplied by the patient’s position, including the active visit. With no completed-visit history, it displays no estimate rather than inventing one.
 
-When a ticket is called, the server records its actual arrival-to-call wait. The staff dashboard reports today’s completed visits, average visit duration from the recent-history sample, and average absolute estimate error separately for on-time and late-adjusted tickets. The Daily report uses the selected clinic-local queue date; average wait includes tickets that were called, while average visit time includes completed visits only. Empty averages and busiest-hour results are null and shown as “No data.” CSV includes token number, status, priority/walk-in flags, check-in/call/finish timestamps and wait/visit minutes; print/PDF contains summary metrics only. Neither export contains patient names or phone numbers. The simulator compares FIFO and priority-first ordering using configurable arrivals, priority share, service-time bounds, and an optional repeatable random seed; it does not write simulated data to the database.
+When a ticket is called, the server records its actual arrival-to-call wait. The staff dashboard reports today’s completed visits, average visit duration from the recent-history sample, and average absolute estimate error separately for on-time and late-adjusted tickets. The Daily report uses the selected clinic-local queue date; average wait includes tickets that were called, while average visit time includes completed visits only. Empty averages and busiest-hour results are null and shown as “No data.” CSV includes token number, status, priority/walk-in flags, check-in/call/finish timestamps and wait/visit minutes; print/PDF contains summary metrics only. Neither export contains patient names or phone numbers.
 
 ## Setup
 

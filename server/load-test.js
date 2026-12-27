@@ -121,8 +121,8 @@ async function run() {
      RETURNING id`, [clinicId])
   const queueId = queueRows[0].id
   const { rows: tokens } = await db.query(
-    `INSERT INTO tokens(queue_id,number,name)
-     SELECT $1,series.number,'Load test patient '||series.number
+    `INSERT INTO tokens(queue_id,number,name,queue_position)
+     SELECT $1,series.number,'Load test patient '||series.number,series.number
      FROM generate_series(1,$2::int) AS series(number)
      RETURNING id,number`, [queueId, clientCount])
   await db.query('UPDATE queues SET last_token=$2 WHERE id=$1', [queueId, clientCount])

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { io } from 'socket.io-client'
 import QRCode from 'qrcode'
@@ -143,7 +143,7 @@ function QueueSimulator({ authorized, history }) {
 
   return <article className="panel simulator-panel" id="queue-lab">
     <div className="panel-heading">
-    <div><div className="eyebrow">07 / QUEUE LAB</div><h2>Try a different <i>flow.</i></h2></div>
+    <div><div className="eyebrow">05 / QUEUE LAB</div><h2>Try a different <i>flow.</i></h2></div>
       <span className="heading-icon">⌁</span>
     </div>
     {!authorized ? <div className="simulator-locked"><span>⌑</span><p>Unlock the staff desk to run a private queue simulation.</p></div> : <>
@@ -185,6 +185,7 @@ function PatientDisplay() {
   const [clinicDate, setClinicDate] = useState(null)
   const [clinicBatch, setClinicBatch] = useState(1)
   const [voice, setVoice] = useState(false)
+  const [voiceError, setVoiceError] = useState('')
   const previousNumber = useRef(null)
   const initialSnapshot = useRef(true)
   const voiceEnabled = useRef(false)
@@ -192,6 +193,27 @@ function PatientDisplay() {
   const activeBatch = useRef(1)
   const queueDate = useRef(null)
   const queueBatch = useRef(1)
+
+  function announce(text) {
+    if (!('speechSynthesis' in window) || typeof SpeechSynthesisUtterance === 'undefined') {
+      setVoiceError('Voice announcements are not supported in this browser.')
+      return
+    }
+    try {
+      const utterance = new SpeechSynthesisUtterance(text)
+      utterance.onstart = () => setVoiceError('')
+      utterance.onerror = event => {
+        if (event.error === 'canceled' || event.error === 'interrupted') return
+        console.error('Voice announcement failed:', event.error)
+        setVoiceError('Voice could not play. Check this screen’s audio output.')
+      }
+      window.speechSynthesis.cancel()
+      window.speechSynthesis.speak(utterance)
+    } catch (error) {
+      console.error('Unable to start voice announcement:', error)
+      setVoiceError('Voice could not start. Check this screen’s audio output.')
+    }
+  }
 
   useEffect(() => {
     let active = true
@@ -209,13 +231,9 @@ function PatientDisplay() {
         setClinicBatch(data.batch || 1)
       }
       setQueue(data)
-      if (!initialSnapshot.current && voiceEnabled.current &&
-          data.currentNumber != null && data.currentNumber !== previousNumber.current) {
-        if ('speechSynthesis' in window) {
-          const announcement = new SpeechSynthesisUtterance(`Token ${data.currentNumber}, please come in.`)
-          window.speechSynthesis.cancel()
-          window.speechSynthesis.speak(announcement)
-        }
+      if (voiceEnabled.current && data.currentNumber != null &&
+          (initialSnapshot.current || data.currentNumber !== previousNumber.current)) {
+        announce(`Token ${data.currentNumber}, please come in.`)
       }
       previousNumber.current = data.currentNumber
       initialSnapshot.current = false
@@ -284,7 +302,14 @@ function PatientDisplay() {
     const enabled = !voice
     voiceEnabled.current = enabled
     setVoice(enabled)
-    if (!enabled) window.speechSynthesis?.cancel()
+    setVoiceError('')
+    if (enabled) {
+      announce(queue.currentNumber == null
+        ? 'Voice announcements enabled.'
+        : `Token ${queue.currentNumber}, please come in.`)
+    } else {
+      window.speechSynthesis?.cancel()
+    }
   }
 
   return <main className="tv-shell">
@@ -293,7 +318,7 @@ function PatientDisplay() {
       : new Date().toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric', timeZone: clinicTimezone || undefined })}</time></header>
     <section className="tv-now">
       <div className="tv-label"><span /> NOW SERVING</div>
-      <div className="tv-number">{!online || queue.currentNumber == null ? '—' : String(queue.currentNumber).padStart(2, '0')}</div>
+      <div className="tv-number" key={queue.currentNumber ?? 'empty'}>{!online || queue.currentNumber == null ? '—' : String(queue.currentNumber).padStart(2, '0')}</div>
       <p>{!online ? 'Queue information will return when the connection is restored.' : queue.currentNumber == null ? 'Waiting for the next patient' : 'Please come to the front desk'}</p>
     </section>
     <section className="tv-next">
@@ -302,7 +327,9 @@ function PatientDisplay() {
     </section>
     <footer className="tv-footer">
       <span>Keep your ticket nearby. We’ll call your number here.</span>
-      <button onClick={toggleVoice} disabled={!('speechSynthesis' in window)}>
+      {voiceError && <span className="tv-voice-error" role="alert">{voiceError}</span>}
+      <button onClick={toggleVoice} aria-pressed={voice}
+        disabled={!('speechSynthesis' in window) || typeof SpeechSynthesisUtterance === 'undefined'}>
         {voice ? 'Turn voice off' : 'Enable voice announcements'}
       </button>
     </footer>
@@ -341,7 +368,7 @@ function WalkInPanel({ authorized, pin, online, onAuthFailure }) {
   }
 
   return <article className="panel walk-in-panel">
-    <div className="panel-heading"><div><div className="eyebrow">05 / WALK-IN DESK</div><h2>Check in a <i>walk-in.</i></h2></div><span className="heading-icon">＋</span></div>
+    <div className="panel-heading"><div><div className="eyebrow">03 / WALK-IN DESK</div><h2>Check in a <i>walk-in.</i></h2></div><span className="heading-icon">＋</span></div>
     {!authorized
       ? <div className="simulator-locked"><span>⌑</span><p>Unlock the staff desk to add a walk-in.</p></div>
       : <form className="walk-in-form" onSubmit={addWalkIn}>
@@ -444,7 +471,7 @@ function DailyReportPanel({ authorized, pin, today, refreshKey, onAuthFailure })
   }
 
   return <article className="panel daily-report-panel" id="daily-report">
-    <div className="panel-heading"><div><div className="eyebrow">06 / DAY-END REVIEW</div><h2>Daily <i>report.</i></h2></div><span className="heading-icon">▤</span></div>
+    <div className="panel-heading"><div><div className="eyebrow">04 / DAY-END REVIEW</div><h2>Daily <i>report.</i></h2></div><span className="heading-icon">▤</span></div>
     {!authorized ? <div className="simulator-locked"><span>⌑</span><p>Unlock the staff desk to view daily reports.</p></div> : <>
       <div className="report-toolbar">
         <label htmlFor="report-date">REPORT DATE</label>
@@ -547,7 +574,7 @@ function QueueResetPanel({ authorized, pin, today, batch, onBatchReset, onAuthFa
 
   return <article className="panel end-day-panel">
     <div className="panel-heading">
-      <div><div className="eyebrow">07 / RESET ACTIVE QUEUE</div><h2>Start fresh, <i>anytime.</i></h2></div>
+      <div><div className="eyebrow">06 / RESET ACTIVE QUEUE</div><h2>Start fresh, <i>anytime.</i></h2></div>
       <span className="heading-icon">↗</span>
     </div>
     {!authorized
@@ -590,6 +617,8 @@ function App({ staffPage }) {
   const [clinicDate, setClinicDate] = useState(null)
   const [clinicBatch, setClinicBatch] = useState(1)
   const clinicState = useRef({ date: null, batch: 1 })
+  const queueListRef = useRef(null)
+  const queueRowPositions = useRef(new Map())
   const [confirmCancel, setConfirmCancel] = useState(false)
   const [outbox, setOutbox] = useState([])
   const [syncingActions, setSyncingActions] = useState(false)
@@ -1074,6 +1103,30 @@ function App({ staffPage }) {
     : ticket?.serving ? 'IN CONSULTATION' : 'DESK VIEW LOCKED'
   const filtered = waiting.filter(person =>
     `${person.name} ${person.number} ${person.phone || ''}`.toLowerCase().includes(search.toLowerCase()))
+  const queueOrderKey = filtered.map(person => person.id).join('|')
+  useLayoutEffect(() => {
+    const list = queueListRef.current
+    if (!list) {
+      queueRowPositions.current = new Map()
+      return
+    }
+
+    const nextPositions = new Map()
+    const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    for (const row of list.querySelectorAll('[data-queue-key]')) {
+      const key = row.dataset.queueKey
+      const top = row.getBoundingClientRect().top
+      const previousTop = queueRowPositions.current.get(key)
+      if (!reducedMotion && previousTop != null && previousTop !== top && typeof row.animate === 'function') {
+        row.animate(
+          [{ transform: `translateY(${previousTop - top}px)` }, { transform: 'translateY(0)' }],
+          { duration: 240, easing: 'ease-out' }
+        )
+      }
+      nextPositions.set(key, top)
+    }
+    queueRowPositions.current = nextPositions
+  }, [queueOrderKey])
   const queueSummary = staffAuthorized
     ? waiting.length ? `#${waiting[0].number} · ${waiting[0].name}` : 'No one waiting'
     : ticket?.status === 'waiting' ? ticket.ahead ? `${ticket.ahead} ahead of your token` : 'You’re next in line'
@@ -1085,6 +1138,9 @@ function App({ staffPage }) {
     cancelled: 'This token was cancelled. You can check in again whenever you’re ready.',
     waiting: ticket.ahead === 0 ? 'You’re next in line.' : `${ticket.ahead} ${ticket.ahead === 1 ? 'person' : 'people'} ahead of you.`
   })[ticket.status]
+  const ticketProgress = ticket?.status === 'waiting'
+    ? 100 / (Math.max(0, Number(ticket.ahead) || 0) + 1)
+    : 100
   const actionLabels = {
     next: 'Call next patient',
     complete: 'Finish visit',
@@ -1122,7 +1178,7 @@ function App({ staffPage }) {
           : `${pendingActionName || 'Saved actions'} will sync when the network and staff connection return.`
       : 'Resolve or discard this action before continuing.'
 
-  return <div className="app-shell">
+  return <div className={staffPage ? 'app-shell staff-app' : 'app-shell patient-app'}>
     {!staffPage && callAlert && <aside className="turn-alert" role="alert" aria-atomic="true">
       <div className="turn-alert-top"><span>YOUR TURN · TOKEN #{callAlert.number}</span>
         <button className="turn-alert-close" aria-label="Dismiss your turn notification" onClick={() => setCallAlert(null)}>×</button>
@@ -1175,10 +1231,11 @@ function App({ staffPage }) {
       <section className={`main-grid ${staffPage ? 'staff-grid' : 'patient-grid'}`}>
         {!staffPage && <article className="panel checkin-panel" id="patient-check-in">
           <div className="panel-heading"><div><div className="eyebrow">01 / YOUR VISIT</div><h2>Your place, <i>secured.</i></h2></div><span className="heading-icon">↘</span></div>
-          {ticket && !locallyFinishingTicket ? <div className="ticket-card">
+          {ticket && !locallyFinishingTicket ? <div className={`ticket-card ticket-${ticket.status}`}>
             <div className="ticket-top"><span className="ticket-label">YOUR QUEUE PASS</span><span className={`status-pill ${ticket.status}`}><i />{ticket.status}</span></div>
-            <div className="ticket-number">#<strong>{ticket.number}</strong></div>
+            <div className="ticket-number">#<strong key={ticket.number}>{ticket.number}</strong></div>
             <p className="ticket-message">{statusMessage}</p>
+            <div className={`ticket-progress ticket-progress-${ticket.status}`} style={{ '--ticket-progress': `${ticketProgress}%` }} aria-hidden="true"><span /></div>
             {ticket.status === 'waiting' && <>
               <div className="wait-estimate">
                 <span>◷</span><span>EST. WAIT <b>{ticket.waitMin == null ? 'COLLECTING HISTORY' : `${ticket.waitMin}–${ticket.waitMax} MIN`}</b></span>
@@ -1221,7 +1278,7 @@ function App({ staffPage }) {
           <div className="panel-heading"><div><div className="eyebrow">02 / AT THE DESK</div><h2>The <i>now</i> moment.</h2></div><span className="on-air"><i /> ON AIR</span></div>
           <div className="now-card">
             <div className="now-card-top"><span>CURRENTLY WITH THE CARE TEAM</span><span className="sparkle">✳</span></div>
-            <div className="now-number">{nowServing == null ? '––' : String(nowServing).padStart(2, '0')}</div>
+            <div className="now-number" key={nowServing ?? 'empty'}>{nowServing == null ? '––' : String(nowServing).padStart(2, '0')}</div>
             <div className="now-person">{nowPerson}</div>
             <div className="now-bottom"><span className="now-indicator"><i /> {nowStatus}</span><span>FRONT DESK&nbsp; ↗</span></div>
           </div>
@@ -1229,34 +1286,19 @@ function App({ staffPage }) {
           <div className="callout"><span className="callout-mark">✳</span><p><b>Heads up, neighbor.</b> We’ll call your number right here. No need to hover.</p><span>✦</span></div>
         </article>}
 
-        {staffPage && <article className="panel queue-panel" id="who-around">
-          <div className="panel-heading"><div><div className="eyebrow">03 / THE FLOW</div><h2>Who’s <i>around.</i></h2></div><span className="queue-total">{staffAuthorized ? waiting.length.toString().padStart(2, '0') : '—'}<small> IN LINE</small></span></div>
-          <label className="search-box"><span>⌕</span><input aria-label="Search waiting patients" value={search} onChange={event => setSearch(event.target.value)} placeholder="Find a name, phone, or token" /><kbd>⌘ K</kbd></label>
-          <div className="queue-list">
-            {filtered.length ? filtered.map((person, index) => <div className={`queue-person ${person.priority ? 'priority' : ''}`} key={person.id}>
-              <span className="queue-position">{String(index + 1).padStart(2, '0')}</span><span className="queue-avatar">{person.name.trim().charAt(0).toUpperCase()}</span>
-              <span className="queue-name"><b>{person.name}</b><small>{person.priority ? 'HIGH PRIORITY' : 'CHECKED IN'}{person.phone ? ` · ${person.phone}` : ''}{person.lateUsed ? ' · LATE ADJUSTMENT' : ''}</small></span><span className="queue-token">#{person.number}</span>
-              {staffAuthorized && <button className={`priority-button ${person.priority ? 'priority-active' : ''}`} disabled={staffActionsBlocked} aria-label={person.priority ? `Remove emergency priority from ${person.name}` : `Mark ${person.name} as high priority`} onClick={() => queueStaffAction('priority', person)}>{person.priority ? 'Clear priority' : 'Mark urgent'}</button>}
-            </div>) : <div className="empty-queue"><span>✳</span><b>{search ? 'No match in the queue.' : staffAuthorized ? 'A little room to breathe.' : 'The desk view is private.'}</b><small>{search ? 'Try another name, phone, or token.' : staffAuthorized ? 'No one waiting right now.' : 'Unlock team controls to see the live line.'}</small></div>}
-          </div>
-          <div className="queue-footer"><span><i /> PRIORITY PATIENTS MOVE FIRST</span><span>{online ? 'LIVE' : 'OFFLINE'}</span></div>
-          {skipped.length > 0 && <section className="skipped-section" aria-label="Skipped patients today">
-            <div className="skipped-heading"><span>SKIPPED TODAY</span><b>{skipped.length}</b></div>
-            <div className="skipped-list">{skipped.map(person => <div className="skipped-person" key={person.id}>
-              <span><b>#{person.number} · {person.name}</b><small>Skipped from today’s queue</small></span>
-              <button className="undo-skip-button" disabled={staffActionsBlocked}
-                aria-label={`Undo skip for token #${person.number}`}
-                onClick={() => queueStaffAction('undo-skip', person)}>Undo skip</button>
-            </div>)}</div>
-          </section>}
-        </article>}
-
         {staffPage && <article className="panel desk-panel" id="staff-desk">
-          <div className="panel-heading"><div><div className="eyebrow">04 / TEAM CONSOLE</div><h2>Front desk, <i>in sync.</i></h2></div><span className="heading-icon">⌘</span></div>
+          <div className="panel-heading"><div><div className="eyebrow">01 / TEAM CONSOLE</div><h2>Front desk, <i>in sync.</i></h2></div><span className="heading-icon">⌘</span></div>
           {!staffAuthorized ? <form className="unlock-form" onSubmit={unlockDesk}>
             <div className="lock-badge">⌑</div><div><b>Your team’s controls</b><p>Use your clinic staff PIN or passphrase. Production requires at least 12 characters.</p></div>
             <div className="unlock-input"><input aria-label="Staff PIN or passphrase" type="password" autoCapitalize="off" spellCheck="false" value={pinInput} onChange={event => setPinInput(event.target.value)} placeholder="Enter staff PIN or passphrase" /><button className="unlock-button">Unlock ↗</button></div>
           </form> : <div className="staff-controls">
+            <div className="staff-current-card" aria-live="polite">
+              <span className="staff-current-label">NOW SERVING</span>
+              <div className="staff-current-content">
+                <strong>{current ? `#${current.number}` : '—'}</strong>
+                <span><b>{current?.name ?? 'No patient called'}</b><small>{current ? 'IN CONSULTATION' : 'READY FOR NEXT'}</small></span>
+              </div>
+            </div>
             <div className="staff-ready"><span className="staff-check">✓</span><span><b>{online ? 'Desk is connected' : 'Offline desk mode'}</b><small>Actions are saved locally and checked against the live queue before sync.</small></span><button className="lock-button" onClick={lockDesk}>Lock</button></div>
             <div className="action-row"><button className="primary-button call-button" disabled={!waiting.length || Boolean(current) || (staffActionsBlocked && !canQueueNextAfterFinish)} onClick={() => queueStaffAction('next', current)}>Call next patient <span>↗</span></button>{current && <button className="complete-button" disabled={staffActionsBlocked} onClick={() => queueStaffAction('complete', current)}>Finish visit</button>}{current && <button className="recall-button" disabled={staffActionsBlocked} onClick={() => queueStaffAction('recall', current)}>Recall</button>}<button className="skip-button" disabled={staffActionsBlocked || !current} onClick={() => queueStaffAction('skip', current)}>Skip</button></div>
             {current && waiting.length > 0 && <p className="action-hint">Finish or skip the active visit first; then Call next will be available.</p>}
@@ -1278,6 +1320,28 @@ function App({ staffPage }) {
             <div className="qr-copy"><small>THE SHORTCUT TO A BETTER VISIT</small><b>Scan to check in.</b><span>One scan and you’re on your way.</span><span className="qr-link">{location.host} <i>↗</i></span></div>
             <span className="qr-flower">✳</span>
           </div>}
+        </article>}
+
+        {staffPage && <article className="panel queue-panel" id="who-around">
+          <div className="panel-heading"><div><div className="eyebrow">02 / THE FLOW</div><h2>Who’s <i>around.</i></h2></div><span className="queue-total">{staffAuthorized ? waiting.length.toString().padStart(2, '0') : '—'}<small> IN LINE</small></span></div>
+          <label className="search-box"><span>⌕</span><input aria-label="Search waiting patients" value={search} onChange={event => setSearch(event.target.value)} placeholder="Find a name, phone, or token" /><kbd>⌘ K</kbd></label>
+          <div className="queue-list" ref={queueListRef}>
+            {filtered.length ? filtered.map((person, index) => <div className={`queue-person ${person.priority ? 'priority' : ''}`} data-queue-key={person.id} key={person.id}>
+              <span className="queue-position">{String(index + 1).padStart(2, '0')}</span><span className="queue-avatar">{person.name.trim().charAt(0).toUpperCase()}</span>
+              <span className="queue-name"><b>{person.name}</b><small>{person.priority ? 'HIGH PRIORITY' : 'CHECKED IN'}{person.phone ? ` · ${person.phone}` : ''}{person.lateUsed ? ' · LATE ADJUSTMENT' : ''}</small></span><span className="queue-token">#{person.number}</span>
+              {staffAuthorized && <button className={`priority-button ${person.priority ? 'priority-active' : ''}`} disabled={staffActionsBlocked} aria-label={person.priority ? `Remove emergency priority from ${person.name}` : `Mark ${person.name} as high priority`} onClick={() => queueStaffAction('priority', person)}>{person.priority ? 'Clear priority' : 'Mark urgent'}</button>}
+            </div>) : <div className="empty-queue"><span>✳</span><b>{search ? 'No match in the queue.' : staffAuthorized ? 'A little room to breathe.' : 'The desk view is private.'}</b><small>{search ? 'Try another name, phone, or token.' : staffAuthorized ? 'No one waiting right now.' : 'Unlock team controls to see the live line.'}</small></div>}
+          </div>
+          <div className="queue-footer"><span><i /> PRIORITY PATIENTS MOVE FIRST</span><span>{online ? 'LIVE' : 'OFFLINE'}</span></div>
+          {skipped.length > 0 && <section className="skipped-section" aria-label="Skipped patients today">
+            <div className="skipped-heading"><span>SKIPPED TODAY</span><b>{skipped.length}</b></div>
+            <div className="skipped-list">{skipped.map(person => <div className="skipped-person" key={person.id}>
+              <span><b>#{person.number} · {person.name}</b><small>Skipped from today’s queue</small></span>
+              <button className="undo-skip-button" disabled={staffActionsBlocked}
+                aria-label={`Undo skip for token #${person.number}`}
+                onClick={() => queueStaffAction('undo-skip', person)}>Undo skip</button>
+            </div>)}</div>
+          </section>}
         </article>}
 
         {staffPage && <WalkInPanel authorized={staffAuthorized} pin={pin} online={online} onAuthFailure={staffAuthFailed} />}

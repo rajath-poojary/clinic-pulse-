@@ -474,6 +474,32 @@ test('production startup requires an explicit non-default PIN and clinic timezon
   assert.match(missingTimezone.output, /Set CLINIC_TIMEZONE/)
 })
 
+test('walk-ins join behind existing waiters, including patients marked late', async () => {
+  const latePatient = await join('late walk-in ordering fixture', randomUUID())
+  const lateResponse = await request(`/api/tokens/${latePatient.id}/late`, { method: 'POST' })
+  assert.equal(lateResponse.status, 200)
+
+  const existingQueue = await staffQueue()
+  const existingWaiters = existingQueue.list
+    .filter(token => token.status === 'waiting')
+    .map(token => token.id)
+  const key = randomUUID()
+  const response = await staffPost('/api/staff/walk-ins', {
+    name: 'walk-in ordering fixture',
+    key
+  })
+  assert.equal(response.status, 200)
+  const walkIn = await response.json()
+
+  const updatedQueue = await staffQueue()
+  const waitingIds = updatedQueue.list
+    .filter(token => token.status === 'waiting')
+    .map(token => token.id)
+  const walkInIndex = waitingIds.indexOf(walkIn.id)
+  assert.ok(walkInIndex >= 0)
+  assert.ok(existingWaiters.every(id => waitingIds.indexOf(id) < walkInIndex))
+})
+
 test('staff walk-ins use transactional token numbers and idempotent retries', async () => {
   const key = randomUUID()
   const body = { name: 'front desk walk-in', phone: '', key }
