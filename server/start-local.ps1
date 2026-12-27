@@ -17,11 +17,13 @@ if (-not (Test-Path -LiteralPath $envFile)) {
 Remove-Item Env:VAPID_PUBLIC_KEY,Env:VAPID_PRIVATE_KEY,Env:VAPID_SUBJECT -ErrorAction SilentlyContinue
 $loaded = @{}
 foreach ($line in Get-Content -LiteralPath $envFile) {
-  if ($line -match '^(VAPID_PUBLIC_KEY|VAPID_PRIVATE_KEY|VAPID_SUBJECT)=(.+)$') {
+  if ($line -match '^(STAFF_PIN|CLINIC_TIMEZONE|VAPID_PUBLIC_KEY|VAPID_PRIVATE_KEY|VAPID_SUBJECT)=(.+)$') {
     [Environment]::SetEnvironmentVariable($matches[1], $matches[2], 'Process')
     $loaded[$matches[1]] = $true
   }
 }
-if ($loaded.Count -ne 3) { throw 'Local VAPID settings are incomplete in server/.env.local.' }
+foreach ($name in @('VAPID_PUBLIC_KEY', 'VAPID_PRIVATE_KEY', 'VAPID_SUBJECT')) {
+  if (-not $loaded.ContainsKey($name)) { throw 'Local VAPID settings are incomplete in server/.env.local.' }
+}
 
 & node index.js

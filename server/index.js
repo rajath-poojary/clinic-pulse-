@@ -7,18 +7,18 @@ const { isDeepStrictEqual } = require('util')
 const { Pool } = require('pg')
 const { Server } = require('socket.io')
 const webpush = require('web-push')
+const { buildResetReportWorkbook } = require('./reportWorkbook')
 
 const NODE_ENV = process.env.NODE_ENV || 'development'
 const configuredPin = process.env.STAFF_PIN?.trim() || null
 const configuredTimezone = process.env.CLINIC_TIMEZONE?.trim() || null
-const CLINIC_TIMEZONE = configuredTimezone || 'UTC'
+const CLINIC_TIMEZONE = configuredTimezone || 'Asia/Kolkata'
 const CLINIC_ID = Number.parseInt(process.env.CLINIC_ID || '1', 10)
 const CLINIC_NAME = process.env.CLINIC_NAME?.trim() || null
 const MAX_TRAVEL_MINUTES = Number.parseInt(process.env.MAX_TRAVEL_MINUTES || '720', 10)
 const LATE_QUEUE_SHIFT = Number.parseInt(process.env.LATE_QUEUE_SHIFT || '3', 10)
 const FORECAST_HOURLY_MIN_SAMPLES = Number.parseInt(process.env.FORECAST_HOURLY_MIN_SAMPLES || '5', 10)
-const PIN_FAILURE_LIMIT = Number.parseInt(process.env.PIN_FAILURE_LIMIT || '5', 10)
-const PIN_LOCKOUT_MS = Number.parseInt(process.env.PIN_LOCKOUT_MS || '900000', 10)
+const PRODUCTION_PIN_MIN_LENGTH = 12
 const PUSH_INTERVAL_MS = Number.parseInt(process.env.PUSH_INTERVAL_MS || '30000', 10)
 const QUEUE_REFRESH_INTERVAL_MS = Number.parseInt(process.env.QUEUE_REFRESH_INTERVAL_MS || '30000', 10)
 const JOIN_LIMIT = Number.parseInt(process.env.JOIN_LIMIT_PER_MINUTE || '30', 10)
@@ -28,8 +28,9 @@ const VAPID_PRIVATE_KEY = process.env.VAPID_PRIVATE_KEY || ''
 const VAPID_SUBJECT = process.env.VAPID_SUBJECT || ''
 const pushConfigured = Boolean(VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY && VAPID_SUBJECT)
 
-if (NODE_ENV === 'production' && (!configuredPin || configuredPin === '1234')) {
-  throw new Error('Set a non-default STAFF_PIN before running in production.')
+if (NODE_ENV === 'production' &&
+    (!configuredPin || configuredPin === '1234' || configuredPin.length < PRODUCTION_PIN_MIN_LENGTH)) {
+  throw new Error(`Set a non-default STAFF_PIN with at least ${PRODUCTION_PIN_MIN_LENGTH} characters before running in production.`)
 }
 if (NODE_ENV === 'production' && !configuredTimezone) {
   throw new Error('Set CLINIC_TIMEZONE before running in production.')
@@ -46,16 +47,15 @@ const PIN = configuredPin || '1234'
 const snapshotCache = new Map()
 const snapshotInFlight = new Map()
 const queueJoinHits = new Map()
-const pinFailures = new Map()
-const sendingCallAlerts = new Set()
+const sendingCallAlerts = new Map()
 const SNAPSHOT_TTL_MS = 1500
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 
-if (![CLINIC_ID, MAX_TRAVEL_MINUTES, LATE_QUEUE_SHIFT, FORECAST_HOURLY_MIN_SAMPLES, PIN_FAILURE_LIMIT, PIN_LOCKOUT_MS, PUSH_INTERVAL_MS, QUEUE_REFRESH_INTERVAL_MS, JOIN_LIMIT, PORT].every(Number.isFinite)) {
+if (![CLINIC_ID, MAX_TRAVEL_MINUTES, LATE_QUEUE_SHIFT, FORECAST_HOURLY_MIN_SAMPLES, PUSH_INTERVAL_MS, QUEUE_REFRESH_INTERVAL_MS, JOIN_LIMIT, PORT].every(Number.isFinite)) {
   throw new Error('Queue configuration values must be finite numbers.')
 }
 if (CLINIC_ID < 1 || MAX_TRAVEL_MINUTES < 0 || LATE_QUEUE_SHIFT < 1 ||
-    FORECAST_HOURLY_MIN_SAMPLES < 1 || PIN_FAILURE_LIMIT < 1 || PIN_LOCKOUT_MS < 1000 ||
+    FORECAST_HOURLY_MIN_SAMPLES < 1 ||
     PUSH_INTERVAL_MS < 1000 || QUEUE_REFRESH_INTERVAL_MS < 1000 || JOIN_LIMIT < 1 ||
     PORT < 1 || PORT > 65535) {
   throw new Error('Queue configuration values are outside their allowed ranges.')
@@ -73,6 +73,7 @@ const db = new Pool({
   options: `-c TimeZone=${CLINIC_TIMEZONE}`
 })
 const app = express()
+if (NODE_ENV === 'production') app.set('trust proxy', 1)
 const server = http.createServer(app)
 const io = new Server(server)
 
@@ -112,61 +113,80 @@ async function tx(fn) {
 }
 
 const validUuid = value => typeof value === 'string' && UUID_PATTERN.test(value)
+const clinicRoom = clinicId => `clinic:${clinicId}:public`
 const staffRoom = clinicId => `clinic:${clinicId}:staff`
 const displayRoom = clinicId => `clinic:${clinicId}:display`
 const ticketRoom = tokenId => `ticket:${tokenId}`
 
 async function today(connection) {
+  await connection.query(
+    `INSERT INTO clinic_day_state(clinic_id,active_date,active_batch)
+     VALUES($1,CURRENT_DATE,1) ON CONFLICT(clinic_id) DO NOTHING`, [CLINIC_ID])
+  const { rows: stateRows } = await connection.query(
+    `SELECT GREATEST(active_date,CURRENT_DATE) AS active_date,
+       CASE WHEN active_date<CURRENT_DATE THEN 1 ELSE active_batch END AS active_batch,
+       active_date AS stored_date
+     FROM clinic_day_state WHERE clinic_id=$1 FOR UPDATE`, [CLINIC_ID])
+  const activeDate = stateRows[0].active_date
+  const activeBatch = stateRows[0].active_batch
+  if (stateRows[0].stored_date < activeDate) {
+    await connection.query(
+      'UPDATE clinic_day_state SET active_date=$2,active_batch=1 WHERE clinic_id=$1',
+      [CLINIC_ID, activeDate])
+  }
   const { rows } = await connection.query(
-    `INSERT INTO queues(clinic_id) VALUES($1) ON CONFLICT(clinic_id,date)
-     DO UPDATE SET clinic_id=EXCLUDED.clinic_id RETURNING id`, [CLINIC_ID])
+    `INSERT INTO queues(clinic_id,date,batch_number) VALUES($1,$2,$3)
+     ON CONFLICT(clinic_id,date,batch_number)
+     DO UPDATE SET clinic_id=EXCLUDED.clinic_id RETURNING id`,
+    [CLINIC_ID, activeDate, activeBatch])
   return rows[0].id
 }
 
 async function currentQueueId() {
-  const { rows } = await db.query('SELECT id FROM queues WHERE clinic_id=$1 AND date=CURRENT_DATE', [CLINIC_ID])
+  const { rows } = await db.query(
+    `SELECT id FROM queues
+     WHERE clinic_id=$1 AND date=clinic_current_date($1)
+       AND batch_number=clinic_current_batch($1)`, [CLINIC_ID])
   return rows[0]?.id ?? null
 }
 
-function checkStaffPin(candidate, ip) {
-  const now = Date.now()
-  const previous = pinFailures.get(ip)
+async function createToken({ name, phone, requestKey, travelMinutes = null, walkIn = false }) {
+  return tx(async connection => {
+    const queueId = await today(connection)
+    const previous = requestKey && (await connection.query(
+      `SELECT t.id,t.number,q.clinic_id FROM tokens t
+       JOIN queues q ON q.id=t.queue_id WHERE t.request_key=$1`, [requestKey])).rows[0]
+    if (previous) {
+      if (previous.clinic_id !== CLINIC_ID) {
+        throw new HttpError(409, 'This check-in request key is already in use.', 'REQUEST_KEY_REUSED')
+      }
+      return { token: { id: previous.id, number: previous.number }, queueId }
+    }
+    const { rows: counterRows } = await connection.query(
+      'UPDATE queues SET last_token=last_token+1 WHERE id=$1 RETURNING last_token', [queueId])
+    const { rows } = await connection.query(
+      `INSERT INTO tokens(queue_id,number,name,phone,request_key,travel_minutes,walk_in)
+       VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id,number`,
+      [queueId, counterRows[0].last_token, name, phone || null, requestKey, travelMinutes, walkIn])
+    return { token: rows[0], queueId }
+  })
+}
+
+function checkStaffPin(candidate) {
   const supplied = Buffer.from(String(candidate || ''))
   const expected = Buffer.from(PIN)
   const valid = supplied.length === expected.length && crypto.timingSafeEqual(supplied, expected)
-  if (valid) {
-    pinFailures.delete(ip)
-    return { ok: true }
-  }
-  if (previous?.lockedUntil > now) {
-    return { ok: false, status: 429, error: 'Too many incorrect PIN attempts. Try again later.' }
-  }
-  if (previous?.lockedUntil && previous.lockedUntil <= now) pinFailures.delete(ip)
-
-  const entry = pinFailures.get(ip) || { count: 0, lockedUntil: 0 }
-  entry.count += 1
-  entry.lastFailure = now
-  if (entry.count >= PIN_FAILURE_LIMIT) entry.lockedUntil = now + PIN_LOCKOUT_MS
-  pinFailures.set(ip, entry)
-  return entry.lockedUntil
-    ? { ok: false, status: 429, error: 'Too many incorrect PIN attempts. Try again later.' }
-    : { ok: false, status: 401, error: 'Wrong PIN' }
+  if (valid) return { ok: true }
+  return { ok: false, status: 401, error: 'Wrong PIN' }
 }
 
 const staff = (req, res, next) => {
-  const result = checkStaffPin(req.get('x-pin'), req.ip)
-  if (!result.ok) return res.status(result.status).json({ error: result.error })
+  const result = checkStaffPin(req.get('x-pin'))
+  if (!result.ok) {
+    return res.status(result.status).json({ error: result.error })
+  }
   next()
 }
-
-setInterval(() => {
-  const now = Date.now()
-  const cutoff = now - PIN_LOCKOUT_MS
-  for (const [ip, entry] of pinFailures) {
-    if (!entry.lockedUntil && entry.lastFailure < cutoff) pinFailures.delete(ip)
-    else if (entry.lockedUntil && entry.lockedUntil <= now) pinFailures.delete(ip)
-  }
-}, 60000).unref()
 
 let joinWindowStartedAt = Date.now()
 const limitJoin = (req, res, next) => {
@@ -187,10 +207,11 @@ async function visitProfile() {
        SELECT EXTRACT(EPOCH FROM (t.done_at-t.called_at))/60.0 AS minutes,
          EXTRACT(HOUR FROM t.called_at)::int AS hour
        FROM tokens t JOIN queues q ON q.id=t.queue_id
-       WHERE q.clinic_id=$1 AND q.date >= CURRENT_DATE - 30 AND q.date <= CURRENT_DATE
+       WHERE q.clinic_id=$1 AND q.date >= clinic_current_date($1) - 30
+         AND q.date <= clinic_current_date($1)
          AND t.status='done' AND t.called_at IS NOT NULL
-         AND t.done_at >= CURRENT_DATE - INTERVAL '30 days'
-         AND t.done_at < CURRENT_DATE + INTERVAL '1 day'
+         AND t.done_at >= clinic_current_date($1) - INTERVAL '30 days'
+         AND t.done_at < clinic_current_date($1) + INTERVAL '1 day'
        ORDER BY t.done_at DESC LIMIT 500
      )
      SELECT COUNT(*)::int AS sample_count,
@@ -227,15 +248,18 @@ function estimateRange(position, profile) {
 }
 
 async function buildSnapshot(queueId) {
-  const [{ rows }, profile] = await Promise.all([
+  const [{ rows }, profile, { rows: queueRows }] = await Promise.all([
     db.query(
       `SELECT id,number,name,phone,status,priority,deferred_positions,late_used,travel_minutes,
           estimate_min,estimate_max,created_at,called_at
-       FROM tokens WHERE queue_id=$1 AND status IN ('waiting','called')
-       ORDER BY CASE WHEN status='called' THEN 0 ELSE 1 END,
+       FROM tokens WHERE queue_id=$1 AND status IN ('waiting','called','skipped')
+       ORDER BY CASE WHEN status='called' THEN 0 WHEN status='waiting' THEN 1 ELSE 2 END,
          priority DESC,(number+deferred_positions),number DESC`, [queueId]),
-    visitProfile()
+    visitProfile(),
+    db.query('SELECT date::text AS date,batch_number AS batch FROM queues WHERE id=$1', [queueId])
   ])
+  const queueDate = queueRows[0].date
+  const queueBatch = queueRows[0].batch
   const current = rows.find(token => token.status === 'called') || null
   const waiting = rows.filter(token => token.status === 'waiting')
   const ticketById = new Map()
@@ -254,6 +278,8 @@ async function buildSnapshot(queueId) {
     token.ahead = index
     ticketById.set(token.id, {
       id: token.id,
+      date: queueDate,
+      batch: queueBatch,
       number: token.number,
       status: token.status,
       ahead: index,
@@ -274,6 +300,8 @@ async function buildSnapshot(queueId) {
   if (current) {
     ticketById.set(current.id, {
       id: current.id,
+      date: queueDate,
+      batch: queueBatch,
       number: current.number,
       status: current.status,
       ahead: 0,
@@ -285,8 +313,9 @@ async function buildSnapshot(queueId) {
   }
 
   const { rows: metricRows } = await db.query(
-    `SELECT COUNT(*) FILTER (WHERE status='done' AND done_at >= CURRENT_DATE
-        AND done_at < CURRENT_DATE + INTERVAL '1 day')::int AS served,
+    `SELECT COUNT(*) FILTER (WHERE status='done' AND done_at >=
+        (SELECT date FROM queues WHERE id=$1)
+        AND done_at < (SELECT date FROM queues WHERE id=$1) + INTERVAL '1 day')::int AS served,
        AVG(ABS(actual_wait_minutes-(estimate_min+estimate_max)/2.0))
          FILTER (WHERE actual_wait_minutes IS NOT NULL AND estimate_min IS NOT NULL)::float AS estimate_error,
        AVG(ABS(actual_wait_minutes-(estimate_min+estimate_max)/2.0))
@@ -298,6 +327,8 @@ async function buildSnapshot(queueId) {
      FROM tokens WHERE queue_id=$1`, [queueId])
   const roundedError = value => value == null ? null : Math.round(value * 10) / 10
   const staffSnapshot = {
+    date: queueDate,
+    batch: queueBatch,
     list: rows.map(token => ({
       id: token.id,
       number: token.number,
@@ -322,6 +353,8 @@ async function buildSnapshot(queueId) {
     }
   }
   const displaySnapshot = {
+    date: queueDate,
+    batch: queueBatch,
     currentNumber: current?.number ?? null,
     nextNumber: waiting[0]?.number ?? null,
     waitingCount: waiting.length,
@@ -352,12 +385,17 @@ async function ticketPayload(tokenId, snapshot) {
   const cached = snapshot.ticketById.get(tokenId)
   if (cached) return cached
   const { rows } = await db.query(
-    `SELECT id,number,status,late_used,queue_id FROM tokens
-     WHERE id=$1 AND queue_id IN (SELECT id FROM queues WHERE clinic_id=$2 AND date=CURRENT_DATE)`,
+    `SELECT t.id,t.number,t.status,t.late_used,t.queue_id,q.date::text AS date,
+       q.batch_number AS batch
+     FROM tokens t JOIN queues q ON q.id=t.queue_id
+     WHERE t.id=$1 AND q.clinic_id=$2 AND q.date=clinic_current_date($2)
+       AND q.batch_number=clinic_current_batch($2)`,
     [tokenId, CLINIC_ID])
   if (!rows[0]) return null
   return {
     id: rows[0].id,
+    date: rows[0].date,
+    batch: rows[0].batch,
     number: rows[0].number,
     status: rows[0].status,
     ahead: 0,
@@ -389,12 +427,16 @@ function socketAck(callback, result) {
 }
 
 io.on('connection', socket => {
-  const clientIp = socket.handshake.address || 'unknown'
+  socket.on('subscribe:clinic', () => socket.join(clinicRoom(CLINIC_ID)))
   socket.on('subscribe:staff', async (pin, callback) => {
-    const result = checkStaffPin(pin, clientIp)
+    const result = checkStaffPin(pin)
     if (!result.ok) {
       socket.leave(staffRoom(CLINIC_ID))
-      return socketAck(callback, { ok: false, status: result.status, error: result.error })
+      return socketAck(callback, {
+        ok: false,
+        status: result.status,
+        error: result.error
+      })
     }
     try {
       const queueId = await tx(today)
@@ -413,7 +455,8 @@ io.on('connection', socket => {
     try {
       const { rows } = await db.query(
         `SELECT t.queue_id FROM tokens t JOIN queues q ON q.id=t.queue_id
-         WHERE t.id=$1 AND q.clinic_id=$2 AND q.date=CURRENT_DATE`, [tokenId, CLINIC_ID])
+         WHERE t.id=$1 AND q.clinic_id=$2 AND q.date=clinic_current_date($2)
+           AND q.batch_number=clinic_current_batch($2)`, [tokenId, CLINIC_ID])
       if (!rows[0]) return socketAck(callback, { ok: false, error: 'Ticket not found.' })
       socket.join(ticketRoom(tokenId))
       const snapshot = await getSnapshot(rows[0].queue_id)
@@ -448,7 +491,9 @@ app.get('/api/push/key', (req, res) => res.json({
 
 app.get('/api/clinic', route(async (req, res) => {
   const { rows } = await db.query(
-    `SELECT CURRENT_DATE::text AS date,current_setting('TimeZone') AS timezone`)
+    `SELECT clinic_current_date($1)::text AS date,clinic_current_batch($1) AS batch,
+       current_setting('TimeZone') AS timezone`,
+    [CLINIC_ID])
   res.json(rows[0])
 }))
 
@@ -462,19 +507,7 @@ app.post('/api/tokens', limitJoin, route(async (req, res) => {
     throw new HttpError(400, `Travel time must be between 0 and ${MAX_TRAVEL_MINUTES} minutes.`)
   }
   const requestKey = String(req.body?.key || '').slice(0, 64) || null
-  const token = await tx(async connection => {
-    const queueId = await today(connection)
-    const previous = requestKey && (await connection.query(
-      'SELECT id,number FROM tokens WHERE request_key=$1', [requestKey])).rows[0]
-    if (previous) return previous
-    const { rows: counterRows } = await connection.query(
-      'UPDATE queues SET last_token=last_token+1 WHERE id=$1 RETURNING last_token', [queueId])
-    return (await connection.query(
-      `INSERT INTO tokens(queue_id,number,name,phone,request_key,travel_minutes)
-       VALUES($1,$2,$3,$4,$5,$6) RETURNING id,number`,
-      [queueId, counterRows[0].last_token, name, phone || null, requestKey, travelMinutes])).rows[0]
-  })
-  const queueId = await currentQueueId()
+  const { token, queueId } = await createToken({ name, phone, requestKey, travelMinutes })
   await publishSnapshot(queueId)
   res.json(token)
 }))
@@ -483,7 +516,9 @@ app.get('/api/tokens/:id', route(async (req, res) => {
   if (!validUuid(req.params.id)) throw new HttpError(404, 'Token not found.')
   const { rows } = await db.query(
     `SELECT t.queue_id FROM tokens t JOIN queues q ON q.id=t.queue_id
-     WHERE t.id=$1 AND q.clinic_id=$2 AND q.date=CURRENT_DATE`, [req.params.id, CLINIC_ID])
+     WHERE t.id=$1 AND q.clinic_id=$2 AND q.date=clinic_current_date($2)
+       AND q.batch_number=clinic_current_batch($2)`,
+    [req.params.id, CLINIC_ID])
   if (!rows[0]) throw new HttpError(404, 'Token not found.')
   const snapshot = await getSnapshot(rows[0].queue_id)
   const ticket = await ticketPayload(req.params.id, snapshot)
@@ -491,11 +526,41 @@ app.get('/api/tokens/:id', route(async (req, res) => {
   res.json(ticket)
 }))
 
+app.post('/api/tokens/:id/cancel', route(async (req, res) => {
+  const tokenId = req.params.id
+  if (!validUuid(tokenId)) throw new HttpError(404, 'Token not found.')
+  const result = await tx(async connection => {
+    const activeQueueId = await today(connection)
+    const { rows: found } = await connection.query(
+      `SELECT t.queue_id FROM tokens t JOIN queues q ON q.id=t.queue_id
+       WHERE t.id=$1 AND q.clinic_id=$2 AND q.date=clinic_current_date($2)
+         AND q.batch_number=clinic_current_batch($2)`,
+      [tokenId, CLINIC_ID])
+    if (!found[0] || found[0].queue_id !== activeQueueId) {
+      throw new HttpError(404, 'Token not found.')
+    }
+    const queueId = found[0].queue_id
+    await connection.query('SELECT id FROM queues WHERE id=$1 FOR UPDATE', [queueId])
+    const { rows } = await connection.query(
+      'SELECT status FROM tokens WHERE id=$1 AND queue_id=$2 FOR UPDATE', [tokenId, queueId])
+    if (rows[0]?.status === 'cancelled') return { queueId, changed: false }
+    if (rows[0]?.status !== 'waiting') {
+      throw new HttpError(409, 'Only a waiting patient can cancel this token.', 'CANCEL_UNAVAILABLE')
+    }
+    await connection.query(
+      `UPDATE tokens SET status='cancelled',done_at=NULL WHERE id=$1`, [tokenId])
+    return { queueId, changed: true }
+  })
+  if (result.changed) await publishSnapshot(result.queueId, [tokenId])
+  res.json({ ok: true, status: 'cancelled' })
+}))
+
 app.post('/api/tokens/:id/late', route(async (req, res) => {
   if (!validUuid(req.params.id)) throw new HttpError(404, 'Token not found.')
   const { rows } = await db.query(
     `UPDATE tokens t SET late_used=TRUE,deferred_positions=$1
-     FROM queues q WHERE q.id=t.queue_id AND q.clinic_id=$2 AND q.date=CURRENT_DATE
+     FROM queues q WHERE q.id=t.queue_id AND q.clinic_id=$2 AND q.date=clinic_current_date($2)
+       AND q.batch_number=clinic_current_batch($2)
        AND t.id=$3 AND t.status='waiting' AND t.late_used=FALSE
      RETURNING t.queue_id`, [LATE_QUEUE_SHIFT, CLINIC_ID, req.params.id])
   if (!rows[0]) throw new HttpError(409, 'This ticket can no longer be moved back.', 'LATE_UNAVAILABLE')
@@ -519,7 +584,8 @@ app.put('/api/tokens/:id/push-subscription', route(async (req, res) => {
   if (endpoint.protocol !== 'https:') throw new HttpError(400, 'Push endpoints must use HTTPS.')
   const { rows } = await db.query(
     `UPDATE tokens t SET push_subscription=$1::jsonb,call_alert_enabled=$2,call_alert_sent_at=NULL
-     FROM queues q WHERE q.id=t.queue_id AND q.clinic_id=$3 AND q.date=CURRENT_DATE
+     FROM queues q WHERE q.id=t.queue_id AND q.clinic_id=$3 AND q.date=clinic_current_date($3)
+       AND q.batch_number=clinic_current_batch($3)
        AND t.id=$4 AND t.status IN ('waiting','called')
      RETURNING t.id,t.status`, [JSON.stringify(subscription), callAlertEnabled, CLINIC_ID, req.params.id])
   if (!rows[0]) throw new HttpError(404, 'Active ticket not found.')
@@ -533,6 +599,230 @@ app.get('/api/staff/queue', staff, route(async (req, res) => {
   const queueId = await tx(today)
   const snapshot = await getSnapshot(queueId)
   res.json(snapshot.staff)
+}))
+
+app.post('/api/staff/walk-ins', staff, route(async (req, res) => {
+  const name = String(req.body?.name || '').trim().slice(0, 60)
+  if (!name) throw new HttpError(400, 'Enter the patient name.')
+  const phone = String(req.body?.phone || '').trim().slice(0, 15)
+  const requestKey = req.body?.key
+  if (!validUuid(requestKey)) throw new HttpError(400, 'A valid check-in request key is required.')
+  const { token, queueId } = await createToken({
+    name,
+    phone,
+    requestKey,
+    walkIn: true
+  })
+  await publishSnapshot(queueId)
+  res.json(token)
+}))
+
+app.get('/api/staff/report', staff, route(async (req, res) => {
+  let reportDate = req.query.date
+  if (reportDate === undefined) {
+    const { rows } = await db.query(
+      'SELECT clinic_current_date($1)::text AS date', [CLINIC_ID])
+    reportDate = rows[0].date
+  }
+  const parsedReportDate = typeof reportDate === 'string' &&
+    /^\d{4}-\d{2}-\d{2}$/.test(reportDate) && !reportDate.startsWith('0000')
+    ? new Date(`${reportDate}T00:00:00.000Z`)
+    : null
+  if (!parsedReportDate || Number.isNaN(parsedReportDate.getTime()) ||
+      parsedReportDate.toISOString().slice(0, 10) !== reportDate) {
+    throw new HttpError(400, 'Choose a valid report date.')
+  }
+
+  const report = await tx(async connection => {
+    await connection.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
+    return buildDailyReport(connection, reportDate)
+  })
+  res.json(report)
+}))
+
+async function buildDailyReport(connection, reportDate, includePatientDetails = false, batchNumber = null) {
+  const [summaryResult, tokensResult] = await Promise.all([
+    connection.query(
+      `WITH report_tokens AS (
+         SELECT t.status,t.priority,t.walk_in,t.created_at,t.called_at,t.done_at
+         FROM tokens t JOIN queues q ON q.id=t.queue_id
+         WHERE q.clinic_id=$1 AND q.date=$2::date
+           AND ($3::int IS NULL OR q.batch_number=$3)
+       ), hourly AS (
+         SELECT EXTRACT(HOUR FROM created_at)::int AS hour,COUNT(*)::int AS check_ins
+         FROM report_tokens GROUP BY 1
+       )
+       SELECT COUNT(*)::int AS total_check_ins,
+         COUNT(*) FILTER (WHERE status='done')::int AS completed,
+         COUNT(*) FILTER (WHERE status='skipped')::int AS skipped,
+         COUNT(*) FILTER (WHERE status='cancelled')::int AS cancelled,
+         COUNT(*) FILTER (WHERE status='waiting')::int AS waiting,
+         COUNT(*) FILTER (WHERE status='called')::int AS called,
+         COUNT(*) FILTER (WHERE status IN ('waiting','called'))::int AS active,
+         COUNT(*) FILTER (WHERE walk_in)::int AS walk_ins,
+         COUNT(*) FILTER (WHERE priority<>0)::int AS priority_patients,
+         (AVG(EXTRACT(EPOCH FROM (called_at-created_at))/60.0)
+           FILTER (WHERE called_at IS NOT NULL))::float AS average_wait_minutes,
+         (AVG(EXTRACT(EPOCH FROM (done_at-called_at))/60.0)
+           FILTER (WHERE status='done' AND called_at IS NOT NULL AND done_at IS NOT NULL))::float
+           AS average_visit_minutes,
+         (SELECT hour FROM hourly ORDER BY check_ins DESC,hour LIMIT 1) AS busiest_hour
+       FROM report_tokens`, [CLINIC_ID, reportDate, batchNumber]),
+    connection.query(
+      `SELECT t.number,q.batch_number AS "batchNumber",t.status,
+         (t.priority<>0) AS priority,t.walk_in AS "walkIn",
+         ${includePatientDetails ? 't.name,t.phone,' : ''}
+         to_char(t.created_at AT TIME ZONE $4,'YYYY-MM-DD HH24:MI:SS') AS "checkedInAt",
+         CASE WHEN t.called_at IS NOT NULL
+           THEN to_char(t.called_at AT TIME ZONE $4,'YYYY-MM-DD HH24:MI:SS') ELSE NULL END AS "calledAt",
+         CASE WHEN t.status='done' AND t.done_at IS NOT NULL
+           THEN to_char(t.done_at AT TIME ZONE $4,'YYYY-MM-DD HH24:MI:SS') ELSE NULL END AS "finishedAt",
+         CASE WHEN t.called_at IS NOT NULL
+           THEN ROUND((EXTRACT(EPOCH FROM (t.called_at-t.created_at))/60.0)::numeric,1)::float
+           ELSE NULL END AS "waitMinutes",
+         CASE WHEN t.status='done' AND t.called_at IS NOT NULL AND t.done_at IS NOT NULL
+           THEN ROUND((EXTRACT(EPOCH FROM (t.done_at-t.called_at))/60.0)::numeric,1)::float
+           ELSE NULL END AS "visitMinutes"
+       FROM tokens t JOIN queues q ON q.id=t.queue_id
+       WHERE q.clinic_id=$1 AND q.date=$2::date
+         AND ($3::int IS NULL OR q.batch_number=$3)
+       ORDER BY t.created_at,q.batch_number,t.number`, [CLINIC_ID, reportDate, batchNumber, CLINIC_TIMEZONE])
+  ])
+  const summary = summaryResult.rows[0]
+  return {
+    date: reportDate,
+    summary: {
+      totalCheckIns: summary.total_check_ins,
+      completed: summary.completed,
+      skipped: summary.skipped,
+      cancelled: summary.cancelled,
+      waiting: summary.waiting,
+      called: summary.called,
+      active: summary.active,
+      walkIns: summary.walk_ins,
+      priorityPatients: summary.priority_patients,
+      averageWaitMinutes: summary.average_wait_minutes,
+      averageVisitMinutes: summary.average_visit_minutes,
+      busiestHour: summary.busiest_hour
+    },
+    tokens: tokensResult.rows
+  }
+}
+
+function dailyReportCsv(report) {
+  const escape = value => {
+    let text = String(value ?? '')
+    if (/^[\t\r ]*[=+\-@]/.test(text)) text = `'${text}`
+    return `"${text.replace(/"/g, '""')}"`
+  }
+  const summaryRows = [
+    ['Clinic day', report.date],
+    ['Clinic timezone', CLINIC_TIMEZONE],
+    ['Total check-ins', report.summary.totalCheckIns],
+    ['Completed', report.summary.completed],
+    ['Skipped', report.summary.skipped],
+    ['Cancelled', report.summary.cancelled],
+    ['Waiting', report.summary.waiting],
+    ['Called', report.summary.called],
+    ['Still waiting or called', report.summary.active],
+    ['Walk-ins', report.summary.walkIns],
+    ['Priority patients', report.summary.priorityPatients],
+    ['Average wait minutes', report.summary.averageWaitMinutes ?? 'No data'],
+    ['Average visit minutes', report.summary.averageVisitMinutes ?? 'No data'],
+    ['Busiest hour', report.summary.busiestHour ?? 'No data']
+  ]
+  const columns = [
+    ['batch_number', token => token.batchNumber],
+    ['token_number', token => token.number],
+    ['name', token => token.name],
+    ['phone', token => token.phone],
+    ['status', token => token.status],
+    ['priority', token => token.priority ? 'yes' : 'no'],
+    ['walk_in', token => token.walkIn ? 'yes' : 'no'],
+    ['checked_in_at', token => token.checkedInAt],
+    ['called_at', token => token.calledAt],
+    ['finished_at', token => token.finishedAt],
+    ['wait_minutes', token => token.waitMinutes],
+    ['visit_minutes', token => token.visitMinutes]
+  ]
+  return [
+    ...summaryRows.map(row => row.map(escape).join(',')),
+    '',
+    columns.map(([header]) => escape(header)).join(','),
+    ...report.tokens.map(token => columns.map(([, value]) => escape(value(token))).join(','))
+  ].join('\r\n')
+}
+
+app.post('/api/staff/reset-queue', staff, route(async (req, res) => {
+  const commandId = req.body?.commandId
+  const expectedDate = req.body?.expectedDate
+  const expectedBatch = req.body?.expectedBatch
+  if (!validUuid(commandId) || typeof expectedDate !== 'string' ||
+      !Number.isInteger(expectedBatch) || expectedBatch < 1 ||
+      !/^\d{4}-\d{2}-\d{2}$/.test(expectedDate)) {
+    throw new HttpError(400, 'A command ID, expected clinic date, and active batch are required.')
+  }
+  const expectedDay = new Date(`${expectedDate}T00:00:00.000Z`)
+  if (Number.isNaN(expectedDay.getTime()) || expectedDay.toISOString().slice(0, 10) !== expectedDate) {
+    throw new HttpError(400, 'Choose a valid clinic date.')
+  }
+  const result = await tx(async connection => {
+    const payload = { expectedDate, expectedBatch }
+    const saved = await findSavedCommand(connection, commandId, 'end-day', null, payload)
+    if (saved) {
+      const activeQueueId = await today(connection)
+      const { rows: activeRows } = await connection.query(
+        `SELECT active_date::text AS date,active_batch AS batch
+         FROM clinic_day_state WHERE clinic_id=$1`, [CLINIC_ID])
+      return {
+        report: await buildDailyReport(connection, saved.closedDate, true, saved.closedBatch),
+        closedDate: saved.closedDate,
+        closedBatch: saved.closedBatch,
+        nextDate: activeRows[0].date,
+        nextBatch: activeRows[0].batch,
+        queueId: activeQueueId
+      }
+    }
+
+    await today(connection)
+    const { rows: stateRows } = await connection.query(
+      `SELECT active_date::text AS active_date,active_batch
+       FROM clinic_day_state WHERE clinic_id=$1 FOR UPDATE`, [CLINIC_ID])
+    const closedDate = stateRows[0].active_date
+    const closedBatch = stateRows[0].active_batch
+    if (closedDate !== expectedDate || closedBatch !== expectedBatch) {
+      throw new HttpError(409, 'The active queue changed. Refresh before downloading and resetting it.', 'STALE_CLINIC_QUEUE')
+    }
+    const report = await buildDailyReport(connection, closedDate, true, closedBatch)
+    const nextBatch = closedBatch + 1
+    await connection.query(
+      `UPDATE clinic_day_state SET active_date=$2::date,active_batch=$3
+       WHERE clinic_id=$1`, [CLINIC_ID, closedDate, nextBatch])
+    const { rows: queueRows } = await connection.query(
+      `INSERT INTO queues(clinic_id,date,batch_number) VALUES($1,$2::date,$3)
+       ON CONFLICT(clinic_id,date,batch_number)
+       DO UPDATE SET clinic_id=EXCLUDED.clinic_id RETURNING id`,
+      [CLINIC_ID, closedDate, nextBatch])
+    const savedResult = { closedDate, closedBatch }
+    await saveCommand(connection, commandId, 'end-day', null, payload, savedResult)
+    return {
+      report, closedDate, closedBatch, nextDate: closedDate, nextBatch,
+      queueId: queueRows[0].id
+    }
+  })
+  if (result.queueId) await publishSnapshot(result.queueId)
+  io.to(clinicRoom(CLINIC_ID)).emit('clinic:queue-reset', {
+    date: result.nextDate,
+    batch: result.nextBatch
+  })
+  const workbook = await buildResetReportWorkbook(result.report, CLINIC_TIMEZONE)
+  res.set('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+  res.set('Content-Disposition',
+    `attachment; filename="pulse-queue-report-${result.closedDate}-batch-${result.closedBatch}.xlsx"`)
+  res.set('Cache-Control', 'no-store')
+  res.set('X-Clinic-Next-Date', result.nextDate)
+  res.set('X-Clinic-Next-Batch', String(result.nextBatch))
+  res.send(Buffer.from(workbook))
 }))
 
 async function findSavedCommand(connection, commandId, action, targetId, payload) {
@@ -553,7 +843,7 @@ async function saveCommand(connection, commandId, action, targetId, payload, res
     [commandId, action, targetId, JSON.stringify(payload), JSON.stringify(result)])
 }
 
-app.post('/api/staff/:action(next|skip|complete)', staff, route(async (req, res) => {
+app.post('/api/staff/:action(next|skip|complete|recall)', staff, route(async (req, res) => {
   const action = req.params.action
   const commandId = req.body?.commandId
   const expectedCurrentId = req.body?.expectedCurrentId
@@ -569,10 +859,16 @@ app.post('/api/staff/:action(next|skip|complete)', staff, route(async (req, res)
     if (saved) return { response: saved, changed: [] }
 
     const { rows: currentRows } = await connection.query(
-      `SELECT id FROM tokens WHERE queue_id=$1 AND status='called' FOR UPDATE`, [queueId])
+      `SELECT id,number FROM tokens WHERE queue_id=$1 AND status='called' FOR UPDATE`, [queueId])
     const currentId = currentRows[0]?.id ?? null
     if (currentId !== expectedCurrentId) {
       throw new HttpError(409, 'The current patient changed. Review the live queue before trying again.', 'STALE_QUEUE')
+    }
+    if (action === 'recall') {
+      if (!currentId) throw new HttpError(409, 'There is no current patient to recall.', 'NO_CURRENT_PATIENT')
+      const response = { ok: true, currentTokenId: currentId }
+      await saveCommand(connection, commandId, action, null, payload, response)
+      return { response, changed: [], recall: { id: currentId, number: currentRows[0].number } }
     }
     if (action === 'next' && currentId) {
       throw new HttpError(409, 'Finish the current visit before calling the next patient.', 'VISIT_IN_PROGRESS')
@@ -608,11 +904,49 @@ app.post('/api/staff/:action(next|skip|complete)', staff, route(async (req, res)
     return { response, changed }
   })
   const queueId = await currentQueueId()
-  if (queueId) await publishSnapshot(queueId, result.changed)
+  if (queueId && result.changed.length) await publishSnapshot(queueId, result.changed)
+  if (result.recall) {
+    io.to(ticketRoom(result.recall.id)).emit('ticket:recall', {
+      id: result.recall.id,
+      number: result.recall.number,
+      commandId
+    })
+    sendCallAlert(result.recall.id, true)
+      .catch(error => console.error('Unable to resend call-up alert:', error))
+  }
   const calledTokenId = result.response.currentTokenId
   if (calledTokenId && result.changed.includes(calledTokenId)) {
     sendCallAlert(calledTokenId).catch(error => console.error('Unable to send call-up alert:', error))
   }
+  res.json(result.response)
+}))
+
+app.post('/api/staff/undo-skip/:id', staff, route(async (req, res) => {
+  const targetId = req.params.id
+  const commandId = req.body?.commandId
+  const expectedStatus = req.body?.expectedStatus
+  if (!validUuid(targetId) || !validUuid(commandId) || expectedStatus !== 'skipped') {
+    throw new HttpError(400, 'A ticket, command ID, and skipped status are required.')
+  }
+  const payload = { expectedStatus }
+  const result = await tx(async connection => {
+    const queueId = await today(connection)
+    const saved = await findSavedCommand(connection, commandId, 'undo-skip', targetId, payload)
+    if (saved) return { response: saved, queueId, changed: false }
+    const { rows } = await connection.query(
+      'SELECT status FROM tokens WHERE id=$1 AND queue_id=$2 FOR UPDATE', [targetId, queueId])
+    if (rows[0]?.status !== expectedStatus) {
+      throw new HttpError(409, 'Only a skipped patient from today can be restored.', 'STALE_STATUS')
+    }
+    await connection.query(
+      `UPDATE tokens SET status='waiting',called_at=NULL,done_at=NULL,
+         actual_wait_minutes=NULL,estimate_min=NULL,estimate_max=NULL,call_alert_sent_at=NULL
+       WHERE id=$1 AND queue_id=$2`, [targetId, queueId])
+    const response = { ok: true, status: 'waiting' }
+    await saveCommand(connection, commandId, 'undo-skip', targetId, payload, response)
+    return { response, queueId, changed: true }
+  })
+  if (result.changed) await publishSnapshot(result.queueId, [targetId])
   res.json(result.response)
 }))
 
@@ -686,14 +1020,24 @@ async function sendLeaveAlerts() {
   }
 }
 
-async function sendCallAlert(tokenId) {
-  if (!pushConfigured || sendingCallAlerts.has(tokenId)) return
-  sendingCallAlerts.add(tokenId)
-  try {
+async function sendCallAlert(tokenId, force = false) {
+  if (!pushConfigured) return
+  const pending = sendingCallAlerts.get(tokenId)
+  if (pending) {
+    if (!force) return
+    try {
+      await pending
+    } catch (error) {
+      console.error('Previous call-up alert failed before recall:', error)
+    }
+    return sendCallAlert(tokenId, true)
+  }
+  const delivery = (async () => {
     const { rows } = await db.query(
       `SELECT number,push_subscription FROM tokens
        WHERE id=$1 AND status='called' AND call_alert_enabled=TRUE
-         AND push_subscription IS NOT NULL AND call_alert_sent_at IS NULL`, [tokenId])
+         AND push_subscription IS NOT NULL AND ($2::boolean OR call_alert_sent_at IS NULL)`,
+      [tokenId, force])
     if (!rows[0]) return
     try {
       await webpush.sendNotification(rows[0].push_subscription, JSON.stringify({
@@ -714,9 +1058,13 @@ async function sendCallAlert(tokenId) {
     }
     await db.query(
       `UPDATE tokens SET call_alert_sent_at=now()
-       WHERE id=$1 AND status='called' AND call_alert_sent_at IS NULL`, [tokenId])
+       WHERE id=$1 AND status='called'`, [tokenId])
+  })()
+  sendingCallAlerts.set(tokenId, delivery)
+  try {
+    await delivery
   } finally {
-    sendingCallAlerts.delete(tokenId)
+    if (sendingCallAlerts.get(tokenId) === delivery) sendingCallAlerts.delete(tokenId)
   }
 }
 
@@ -738,6 +1086,8 @@ async function refreshQueue() {
   await sendLeaveAlerts()
   await sendPendingCallAlerts()
 }
+
+app.use('/api', (req, res) => res.status(404).json({ error: 'API endpoint not found.' }))
 
 const dist = path.join(__dirname, '../client/dist')
 app.use(express.static(dist))

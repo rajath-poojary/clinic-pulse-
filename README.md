@@ -21,7 +21,7 @@ $env:CLINIC_TIMEZONE = "Asia/Kolkata"
 npm start
 ```
 
-Open [http://localhost:3000](http://localhost:3000). For local laptop push testing, run `.\start-local.ps1` from `server` instead of `npm start`. The script creates and reuses a development VAPID key pair in the ignored `server/.env.local` file. Phone background notifications require HTTPS.
+Open [http://localhost:3000](http://localhost:3000). For local laptop push testing, run `.\start-local.ps1` from `server` instead of `npm start`. The script creates and reuses a development VAPID key pair and loads an optional local `STAFF_PIN` from the ignored `server/.env.local` file. Without that entry, it uses the shell's `STAFF_PIN` or the development default. Phone background notifications require HTTPS.
 
 ## Tests
 

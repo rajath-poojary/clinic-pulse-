@@ -1,9 +1,9 @@
-const CACHE_NAME = 'pulse-clinic-shell-v2'
+const CACHE_NAME = 'pulse-clinic-shell-v3'
 
 self.addEventListener('install', event => {
   event.waitUntil((async () => {
     const cache = await caches.open(CACHE_NAME)
-    await cache.addAll(['/', '/display'])
+    await cache.addAll(['/', '/staff', '/display'])
     const shell = await cache.match('/')
     const html = await shell.text()
     const assets = Array.from(html.matchAll(/(?:src|href)="([^"]+)"/g), match => match[1])
