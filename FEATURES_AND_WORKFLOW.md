@@ -44,6 +44,55 @@ Staff can compare first-in/first-out with priority-first triage using a configur
 
 The schema includes a partial unique index for one called patient per queue, an index for waiting order including late adjustments, and a queue/date index for completed visits.
 
+## Screens and implementation reference
+
+### Screens and controls
+
+| Screen | What it provides |
+| --- | --- |
+| `/` — clinic dashboard | Patient check-in and personal ticket; live “now serving” summary; a staff-only patient list and search; PIN-protected staff actions; a QR code that opens check-in on the current host; and the staff-only queue simulator. |
+| `/display` — waiting-room screen | Current token, next token, waiting count, connection state, and optional spoken call announcements. It never receives patient names or phone numbers. |
+
+The dashboard is a single React page with section links for Patient, Queue, Staff Desk, and TV Display. Its layout switches to two columns on tablet-sized screens and a single column on narrow phones. The display is a separate route with its own layout.
+
+### Application architecture
+
+- **Client:** React 18 and Vite build the browser app. The production bundle is served by the Express server. Socket.IO supplies live queue, ticket, and display updates.
+- **Server:** Express handles HTTP routes, validation, staff PIN checks, push scheduling, and queue commands. PostgreSQL is the source of truth; the server builds queue snapshots from stored records.
+- **Database:** `clinics` identifies a clinic; `queues` holds one daily token counter per clinic and date; `tokens` stores each check-in, status, priority, wait estimates, and optional alert subscription; `staff_commands` records command IDs and results for safe retries. Schema setup runs at server startup.
+- **No preloaded patients:** Real queue entries are created by patient check-in and stored in PostgreSQL. The rush-hour simulator creates generated patients only in browser memory.
+
+### HTTP and live-update interfaces
+
+| Interface | Access and purpose |
+| --- | --- |
+| `POST /api/tokens` | Public check-in; validates name and optional phone/travel time, allocates a daily number transactionally, and returns the same ticket when the request key is retried. |
+| `GET /api/tokens/:id` | Loads the current status for a ticket ID. |
+| `POST /api/tokens/:id/late` | Applies the one-time late adjustment to a waiting ticket. |
+| `PUT /api/tokens/:id/push-subscription` | Saves a valid browser push subscription when alerts are configured. |
+| `GET /api/staff/queue` | Requires the staff PIN; returns patient details, queue order, and staff metrics. |
+| `POST /api/staff/next`, `/api/staff/complete`, `/api/staff/skip` | Require the staff PIN and an expected-current-ticket ID; apply one explicit queue action. |
+| `POST /api/staff/priority/:id` | Requires the staff PIN and expected prior priority state; sets or clears priority for a waiting ticket. |
+| `GET /api/display` | Returns only token numbers and the waiting count for the public display. |
+| `GET /api/clinic`, `GET /api/push/key` | Return clinic date/timezone and optional push configuration for the client. |
+
+Socket.IO uses separate clinic-scoped rooms for staff and display updates, plus a ticket-specific room for a patient. Staff must authenticate before joining the room that contains patient contact details. The display room receives only token-number snapshots. The client reconnects and resubscribes when its socket reconnects.
+
+### Queue rules, persistence, and reliability
+
+- Queue order is priority first, then token number adjusted by any late deferral. A late ticket remains waiting; it is not deleted or marked skipped.
+- PostgreSQL transactions allocate numbers and serialize staff queue commands. A partial unique index enforces at most one called ticket per queue.
+- Staff commands carry unique IDs and the expected current ticket. The server stores successful command results so retries are idempotent; stale commands return a conflict instead of silently advancing the queue.
+- **Finish** marks the current visit done and leaves the next patient waiting. **Call next** is a separate action and is rejected while another visit is active. **Skip** marks the current ticket skipped and calls the next waiting ticket.
+- Offline staff actions are stored in IndexedDB in creation order. The PIN is not stored. On reconnect, the app replays actions only after staff unlock; a timeout keeps the action available for retry, while a stale-action conflict is shown for staff review.
+- The service worker caches the app shell and built assets for reopening the interface. Queue data, check-ins, and staff changes still require a server connection.
+
+### Wait estimates and reporting
+
+The server samples up to 500 completed visits from the previous 30 days. When the configured minimum number of visits for the current hour is available, it uses that hour’s history; otherwise it uses recent clinic history. The lower and upper wait range use the 25th and 75th percentiles of visit duration multiplied by the patient’s position, including the active visit. With no completed-visit history, it displays no estimate rather than inventing one.
+
+When a ticket is called, the server records its actual arrival-to-call wait. The staff dashboard reports today’s completed visits, average visit duration from the recent-history sample, and average absolute estimate error separately for on-time and late-adjusted tickets. The simulator compares FIFO and priority-first ordering using configurable arrivals, priority share, service-time bounds, and an optional repeatable random seed; it does not write simulated data to the database.
+
 ## Setup
 
 Requires Node.js 20+, npm, and PostgreSQL. For local development, the repository includes a Docker Compose PostgreSQL service:
