@@ -127,6 +127,8 @@ node -e "console.log(require('web-push').generateVAPIDKeys())"
 
 Keep the private key secret. Set `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, and `VAPID_SUBJECT` (a `mailto:` address or site URL) in the server environment before starting it. Without these settings, push opt-ins are not shown. At check-in, patients can independently enable a call-up notification and a leave-time reminder; only the leave-time reminder requires travel time.
 
+For laptop-only local testing on `http://localhost`, [start-local.ps1](./server/start-local.ps1) creates and reuses an ignored development key pair. Use real VAPID settings and HTTPS for deployment; the local key pair does not make an HTTP LAN address secure for phones.
+
 ### Server configuration
 
 | Variable | Default | Purpose |
