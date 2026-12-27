@@ -6,8 +6,9 @@ Pulse is a live clinic queue with patient check-in, a PIN-protected staff consol
 
 - Check in with a name and optional phone number; receive a daily token and live status.
 - See the number of waiting patients ahead and a wait range based on completed visits. The forecast uses recent visits from the same hour when there is enough history, otherwise recent clinic history. With no history, the app does not invent an estimate.
-- When this ticket is called, see a prominent, dismissible **“It’s your turn!”** popup telling you to come to the front desk. It is based on the patient’s ticket-specific live update and also appears if the patient opens the dashboard while already called. The in-app popup requires the dashboard to be open and connected; it is separate from the optional leave-time push alert.
-- Select a travel time and opt in to a browser push alert for when it is time to leave. This feature is available only when the clinic has configured VAPID push keys and the browser supports push notifications.
+- When this ticket is called, see a prominent, dismissible **“It’s your turn!”** popup telling you to come to the front desk. It is based on the patient’s ticket-specific live update and also appears if the patient opens the dashboard while already called.
+- Separately opt in to a browser push notification for when staff calls your token. With browser permission, HTTPS, and clinic VAPID configuration, the notification can arrive while the website is closed. It contains the token number but no patient name or phone number. Without those requirements, the in-app popup still works while the dashboard is open and connected.
+- Select a travel time and optionally opt in to a separate browser push alert for when it is time to leave.
 - Mark that you are running late once. The clinic's configured queue shift moves the ticket back without deleting or skipping it.
 - Keep the ticket on the same browser across refreshes, or check in from the QR code on the front-desk dashboard.
 
@@ -56,13 +57,13 @@ The schema includes a partial unique index for one called patient per queue, an 
 
 The dashboard is a single React page with section links for Patient, Queue, Staff Desk, and TV Display. Its layout switches to two columns on tablet-sized screens and a single column on narrow phones. The display is a separate route with its own layout.
 
-The patient call-up popup is triggered by the current ticket’s `ticket:update` event, or by the ticket status loaded on page open. Other patients do not receive it because each browser subscribes only to its own ticket room. It clears when that ticket leaves the called state or the patient dismisses it.
+The patient call-up popup is triggered by the current ticket’s `ticket:update` event, or by the ticket status loaded on page open. Other patients do not receive it because each browser subscribes only to its own ticket room. It clears when that ticket leaves the called state or the patient dismisses it. Push call-up alerts are sent by the server to the opted-in browser subscription when staff calls the ticket; the service worker displays the notification even if the site is closed.
 
 ### Application architecture
 
 - **Client:** React 18 and Vite build the browser app. The production bundle is served by the Express server. Socket.IO supplies live queue, ticket, and display updates.
 - **Server:** Express handles HTTP routes, validation, staff PIN checks, push scheduling, and queue commands. PostgreSQL is the source of truth; the server builds queue snapshots from stored records.
-- **Database:** `clinics` identifies a clinic; `queues` holds one daily token counter per clinic and date; `tokens` stores each check-in, status, priority, wait estimates, and optional alert subscription; `staff_commands` records command IDs and results for safe retries. Schema setup runs at server startup.
+- **Database:** `clinics` identifies a clinic; `queues` holds one daily token counter per clinic and date; `tokens` stores each check-in, status, priority, wait estimates, and optional alert subscription and delivery state; `staff_commands` records command IDs and results for safe retries. Schema setup runs at server startup.
 - **No preloaded patients:** Real queue entries are created by patient check-in and stored in PostgreSQL. The rush-hour simulator creates generated patients only in browser memory.
 
 ### HTTP and live-update interfaces
@@ -72,7 +73,7 @@ The patient call-up popup is triggered by the current ticket’s `ticket:update`
 | `POST /api/tokens` | Public check-in; validates name and optional phone/travel time, allocates a daily number transactionally, and returns the same ticket when the request key is retried. |
 | `GET /api/tokens/:id` | Loads the current status for a ticket ID. |
 | `POST /api/tokens/:id/late` | Applies the one-time late adjustment to a waiting ticket. |
-| `PUT /api/tokens/:id/push-subscription` | Saves a valid browser push subscription when alerts are configured. |
+| `PUT /api/tokens/:id/push-subscription` | Saves a valid browser push subscription and the patient's separate call-alert opt-in when alerts are configured. |
 | `GET /api/staff/queue` | Requires the staff PIN; returns patient details, queue order, and staff metrics. |
 | `POST /api/staff/next`, `/api/staff/complete`, `/api/staff/skip` | Require the staff PIN and an expected-current-ticket ID; apply one explicit queue action. |
 | `POST /api/staff/priority/:id` | Requires the staff PIN and expected prior priority state; sets or clears priority for a waiting ticket. |
@@ -88,6 +89,7 @@ Socket.IO uses separate clinic-scoped rooms for staff and display updates, plus 
 - Staff commands carry unique IDs and the expected current ticket. The server stores successful command results so retries are idempotent; stale commands return a conflict instead of silently advancing the queue.
 - **Finish** marks the current visit done and leaves the next patient waiting. **Call next** is a separate action and is rejected while another visit is active. **Skip** marks the current ticket skipped and calls the next waiting ticket.
 - Offline staff actions are stored in IndexedDB in creation order. The PIN is not stored. On reconnect, the app replays actions only after staff unlock; a timeout keeps the action available for retry, while a stale-action conflict is shown for staff review.
+- Call-up push alerts are sent only for a patient who opted in. Successful delivery is recorded so retries do not repeatedly notify; failed attempts are retried while the ticket remains called. The in-app popup is the fallback when push is unavailable.
 - The service worker caches the app shell and built assets for reopening the interface. Queue data, check-ins, and staff changes still require a server connection.
 
 ### Wait estimates and reporting
@@ -117,13 +119,13 @@ Open `http://localhost:3000`. Set `CLINIC_ID` to isolate another clinic; the ser
 
 ### Optional push alerts
 
-Push requires HTTPS in real deployments (localhost is allowed for development) and all three VAPID settings. Generate a key pair from the server folder with:
+Push requires HTTPS in real deployments (localhost is allowed for development), browser notification permission, a supported browser/device, and all three VAPID settings. An HTTP site opened from a phone using a LAN IP does not qualify as a secure context, so push will not work in that local-network setup. Generate a key pair from the server folder with:
 
 ```powershell
 node -e "console.log(require('web-push').generateVAPIDKeys())"
 ```
 
-Keep the private key secret. Set `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, and `VAPID_SUBJECT` (a `mailto:` address or site URL) in the server environment before starting it. Without these settings, the push opt-in is not shown.
+Keep the private key secret. Set `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, and `VAPID_SUBJECT` (a `mailto:` address or site URL) in the server environment before starting it. Without these settings, push opt-ins are not shown. At check-in, patients can independently enable a call-up notification and a leave-time reminder; only the leave-time reminder requires travel time.
 
 ### Server configuration
 
@@ -142,7 +144,7 @@ Keep the private key secret. Set `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, and `V
 | `PIN_FAILURE_LIMIT` | `5` | Failed PIN attempts before lockout |
 | `PIN_LOCKOUT_MS` | `900000` | Lockout duration in milliseconds |
 | `JOIN_LIMIT_PER_MINUTE` | `30` | Check-ins allowed per IP per minute |
-| `PUSH_INTERVAL_MS` | `30000` | Leave-alert evaluation interval |
+| `PUSH_INTERVAL_MS` | `30000` | Push-alert evaluation and retry interval |
 | `QUEUE_REFRESH_INTERVAL_MS` | `30000` | Background queue refresh interval |
 | `VAPID_PUBLIC_KEY` | unset | Public key for browser push |
 | `VAPID_PRIVATE_KEY` | unset | Secret key for browser push |
@@ -150,7 +152,7 @@ Keep the private key secret. Set `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, and `V
 
 ## Tests
 
-With PostgreSQL running and `DATABASE_URL` set, run `npm test` in `server/`. The integration tests use a temporary clinic and clean it up afterward. They cover concurrent check-ins, idempotent retries, simultaneous call-next requests, offline replay conflicts, timezone-based queue dates, separate forecast errors, priority controls, PIN lockout recovery, and production configuration guards.
+With PostgreSQL running and `DATABASE_URL` set, run `npm test` in `server/`. The integration tests use a temporary clinic and clean it up afterward. They cover concurrent check-ins, idempotent retries, simultaneous call-next requests, offline replay conflicts, timezone-based queue dates, separate forecast errors, priority controls, call-alert opt-in storage, PIN lockout recovery, and production configuration guards.
 
 ## Production notes
 

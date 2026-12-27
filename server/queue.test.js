@@ -5,8 +5,10 @@ const { setTimeout: delay } = require('node:timers/promises')
 const net = require('node:net')
 const { Pool } = require('pg')
 const { randomUUID } = require('node:crypto')
+const webpush = require('web-push')
 
 const testTimezone = new Date().getUTCHours() < 10 ? 'Pacific/Pago_Pago' : 'Pacific/Kiritimati'
+const testPushKeys = webpush.generateVAPIDKeys()
 const db = new Pool({
   connectionString: process.env.DATABASE_URL || 'postgres://postgres:dev@localhost:5432/queue',
   options: `-c TimeZone=${testTimezone}`
@@ -84,6 +86,9 @@ test.before(async () => {
       NODE_ENV: 'test',
       PORT: String(port),
       STAFF_PIN: staffPin,
+      VAPID_PUBLIC_KEY: testPushKeys.publicKey,
+      VAPID_PRIVATE_KEY: testPushKeys.privateKey,
+      VAPID_SUBJECT: 'mailto:tests@example.invalid',
       DATABASE_URL: process.env.DATABASE_URL || 'postgres://postgres:dev@localhost:5432/queue'
     },
     windowsHide: true
@@ -391,4 +396,29 @@ test('production startup requires an explicit non-default PIN and clinic timezon
   const missingTimezone = await runProductionStart({ STAFF_PIN: 'production-test-pin' })
   assert.equal(missingTimezone.exitCode, 1)
   assert.match(missingTimezone.output, /Set CLINIC_TIMEZONE/)
+})
+
+test('patients can separately opt in to push alerts when their token is called', async () => {
+  const configResponse = await request('/api/push/key')
+  const config = await configResponse.json()
+  assert.equal(configResponse.status, 200)
+  assert.equal(config.publicKey, testPushKeys.publicKey)
+
+  const patient = await join('call alert patient', randomUUID())
+  const subscription = {
+    endpoint: 'https://push.example.invalid/subscription',
+    keys: { p256dh: 'test-p256dh', auth: 'test-auth' }
+  }
+  const response = await request(`/api/tokens/${patient.id}/push-subscription`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ subscription, callAlert: true })
+  })
+  assert.equal(response.status, 200)
+  const saved = await db.query(
+    'SELECT call_alert_enabled,call_alert_sent_at,travel_minutes FROM tokens WHERE id=$1',
+    [patient.id])
+  assert.equal(saved.rows[0].call_alert_enabled, true)
+  assert.equal(saved.rows[0].call_alert_sent_at, null)
+  assert.equal(saved.rows[0].travel_minutes, null)
 })

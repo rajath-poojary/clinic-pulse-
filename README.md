@@ -15,11 +15,11 @@ $env:CLINIC_TIMEZONE = "Asia/Kolkata"
 npm start
 ```
 
-Open [http://localhost:3000](http://localhost:3000). The dashboard combines patient check-in, live ticket status, and PIN-protected staff controls. Staff can view submitted contact details, call or skip patients, and assign or clear high-priority status. There is also a token-only TV display at `/display`, a configurable rush-hour simulator, historical wait ranges, late-arrival handling, and offline staff-action queuing.
+Open [http://localhost:3000](http://localhost:3000). The dashboard combines patient check-in, live ticket status, and PIN-protected staff controls. Staff can view submitted contact details, call or skip patients, and assign or clear high-priority status. There is also a token-only TV display at `/display`, a configurable rush-hour simulator, historical wait ranges, late-arrival handling, offline staff-action queuing, and optional browser push alerts for leave time or when a token is called.
 
 ### Patient phones on the same Wi-Fi
 
-For a local trial, patients can open `http://<front-desk-computer-LAN-IP>:3000` on their own phones while connected to the clinic Wi-Fi. Open the front-desk dashboard using that same LAN address so its check-in QR code also points to a reachable URL. Each device keeps its own active ticket; the server stores the shared queue for staff to manage. If phones cannot connect, Windows Firewall may need to allow Node.js on the Private network. This local HTTP setup is for testing only; use a properly deployed HTTPS service for real patient data.
+For a local trial, patients can open `http://<front-desk-computer-LAN-IP>:3000` on their own phones while connected to the clinic Wi-Fi. Open the front-desk dashboard using that same LAN address so its check-in QR code also points to a reachable URL. Each device keeps its own active ticket; the server stores the shared queue for staff to manage. If phones cannot connect, Windows Firewall may need to allow Node.js on the Private network. This local HTTP setup is for testing only; browser push notifications require HTTPS (localhost is allowed for development), so they will not work from a phone using the LAN HTTP address.
 
 Patient queue records are created by actual check-ins; no fake queue entries are preloaded. Simulator data stays in the browser and is not written to the live queue.
 

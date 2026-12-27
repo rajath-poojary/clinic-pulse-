@@ -57,11 +57,20 @@ self.addEventListener('push', event => {
   try { message = event.data ? event.data.json() : {} } catch (error) {
     console.error('Invalid push notification payload:', error)
   }
-  event.waitUntil(self.registration.showNotification(message.title || 'Clinic queue update', {
-    body: message.body || 'There is an update to your clinic visit.',
-    tag: 'clinic-queue-leave-alert',
-    data: { url: message.url || '/' }
-  }))
+  event.waitUntil((async () => {
+    const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true })
+    const dashboardVisible = clients.some(client => {
+      const url = new URL(client.url)
+      return url.origin === self.location.origin &&
+        url.pathname === '/' && client.visibilityState === 'visible'
+    })
+    if (dashboardVisible) return
+    await self.registration.showNotification(message.title || 'Clinic queue update', {
+      body: message.body || 'There is an update to your clinic visit.',
+      tag: message.tag || 'clinic-queue-leave-alert',
+      data: { url: message.url || '/' }
+    })
+  })())
 })
 
 self.addEventListener('notificationclick', event => {

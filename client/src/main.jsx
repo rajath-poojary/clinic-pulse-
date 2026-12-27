@@ -259,7 +259,10 @@ function App() {
   const [phone, setPhone] = useState('')
   const [travelMinutes, setTravelMinutes] = useState('')
   const [pushEnabled, setPushEnabled] = useState(false)
+  const [callAlertEnabled, setCallAlertEnabled] = useState(false)
   const [pushConfig, setPushConfig] = useState({ publicKey: null, maxTravelMinutes: null })
+  const [pushConfigLoaded, setPushConfigLoaded] = useState(false)
+  const [pushConfigError, setPushConfigError] = useState(false)
   const [joinKey] = useState(() => createCommandId())
   const [qr, setQr] = useState('')
   const [error, setError] = useState('')
@@ -379,8 +382,17 @@ function App() {
     }).then(value => { if (active) setQr(value) })
       .catch(error => console.error('Unable to generate the check-in QR code:', error))
     api('/api/push/key').then(data => {
-      if (active) setPushConfig(data)
-    }).catch(error => console.error('Unable to load push configuration:', error))
+      if (active) {
+        setPushConfig(data)
+        setPushConfigLoaded(true)
+      }
+    }).catch(error => {
+      console.error('Unable to load push configuration:', error)
+      if (active) {
+        setPushConfigLoaded(true)
+        setPushConfigError(true)
+      }
+    })
     api('/api/clinic').then(data => {
       if (active) setClinicTimezone(data.timezone)
     }).catch(error => console.error('Unable to load clinic time settings:', error))
@@ -485,7 +497,8 @@ function App() {
   }, [flushOutbox, online, staffAuthorized])
 
   async function preparePushSubscription() {
-    if (!pushConfig.publicKey || !('serviceWorker' in navigator) || !('PushManager' in window)) {
+    if (!pushConfig.publicKey || !('serviceWorker' in navigator) ||
+        !('PushManager' in window) || !('Notification' in window)) {
       throw new Error('Push alerts are unavailable in this browser or are not configured by the clinic.')
     }
     let permission = Notification.permission
@@ -506,12 +519,15 @@ function App() {
     setError('')
     let subscription = null
     let pushIssue = ''
+    const wantsPush = pushEnabled || callAlertEnabled
     if (pushEnabled) {
       if (!travelMinutes) {
         setError('Enter your travel time to enable a leave reminder.')
         setBusy(false)
         return
       }
+    }
+    if (wantsPush) {
       try { subscription = await preparePushSubscription() }
       catch (pushError) { pushIssue = pushError.message }
     }
@@ -530,14 +546,18 @@ function App() {
       if (subscription) {
         try {
           await api(`/api/tokens/${data.id}/push-subscription`, {
-            method: 'PUT', body: JSON.stringify({ subscription })
+            method: 'PUT', body: JSON.stringify({ subscription, callAlert: callAlertEnabled })
           })
-          setNotice('Check-in saved. Your leave reminder is enabled.')
+          const alerts = [
+            pushEnabled && 'when it is time to leave',
+            callAlertEnabled && 'when your token is called'
+          ].filter(Boolean)
+          setNotice(`Check-in saved. Browser alerts are enabled ${alerts.join(' and ')}.`)
         } catch (subscriptionError) {
           pushIssue = subscriptionError.message
         }
       }
-      if (pushIssue) setError(`Check-in saved, but the leave reminder could not be enabled: ${pushIssue}`)
+      if (pushIssue) setError(`Check-in saved, but browser alerts could not be enabled: ${pushIssue}`)
     } catch (joinError) {
       setError(joinError.message)
     } finally {
@@ -748,10 +768,17 @@ function App() {
             <label htmlFor="patient-phone">PHONE <span>OPTIONAL · FOR THE CARE TEAM</span></label>
             <input id="patient-phone" value={phone} onChange={event => setPhone(event.target.value)} placeholder="Enter phone number" inputMode="tel" maxLength="15" />
             {pushConfig.publicKey && <div className="leave-alert-fields">
-              <label htmlFor="travel-minutes">TRAVEL TIME IN MINUTES</label>
+              <label htmlFor="travel-minutes">TRAVEL TIME IN MINUTES <span>OPTIONAL · FOR LEAVE ALERTS</span></label>
               <input id="travel-minutes" type="number" min="0" max={pushConfig.maxTravelMinutes} value={travelMinutes} onChange={event => setTravelMinutes(event.target.value)} placeholder="How long does it take you to get here?" />
               <label className="push-opt-in"><input type="checkbox" checked={pushEnabled} onChange={event => setPushEnabled(event.target.checked)} /> Send me a browser alert when it’s time to leave</label>
+              <label className="push-opt-in"><input type="checkbox" checked={callAlertEnabled} onChange={event => setCallAlertEnabled(event.target.checked)} /> Notify me when staff calls my token</label>
+              <small className="push-note">Call alerts can arrive while this website is closed, if your browser and device support notifications.</small>
             </div>}
+            {pushConfigLoaded && !pushConfig.publicKey && <p className="push-unavailable">
+              {pushConfigError
+                ? 'Background notification settings could not be loaded. The on-screen call alert still works while this page is open.'
+                : 'Background notifications are not enabled for this clinic. The on-screen call alert still works while this page is open.'}
+            </p>}
             <button className="primary-button" disabled={busy}>{busy ? 'Saving your place…' : 'Get in the queue'}<span>↗</span></button>
             <div className="privacy-note"><span>✳</span> Your place is saved on this device</div>
           </form>}

@@ -47,6 +47,7 @@ const snapshotCache = new Map()
 const snapshotInFlight = new Map()
 const queueJoinHits = new Map()
 const pinFailures = new Map()
+const sendingCallAlerts = new Set()
 const SNAPSHOT_TTL_MS = 1500
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 
@@ -503,9 +504,13 @@ app.post('/api/tokens/:id/late', route(async (req, res) => {
 }))
 
 app.put('/api/tokens/:id/push-subscription', route(async (req, res) => {
-  if (!pushConfigured) throw new HttpError(503, 'Leave alerts are not configured by this clinic.')
+  if (!pushConfigured) throw new HttpError(503, 'Browser push alerts are not configured by this clinic.')
   if (!validUuid(req.params.id)) throw new HttpError(404, 'Token not found.')
   const subscription = req.body?.subscription
+  const callAlertEnabled = req.body?.callAlert ?? false
+  if (typeof callAlertEnabled !== 'boolean') {
+    throw new HttpError(400, 'The call-alert preference must be true or false.')
+  }
   if (!subscription?.endpoint || !subscription?.keys?.p256dh || !subscription?.keys?.auth) {
     throw new HttpError(400, 'A valid browser push subscription is required.')
   }
@@ -513,11 +518,14 @@ app.put('/api/tokens/:id/push-subscription', route(async (req, res) => {
   try { endpoint = new URL(subscription.endpoint) } catch { throw new HttpError(400, 'Invalid push endpoint.') }
   if (endpoint.protocol !== 'https:') throw new HttpError(400, 'Push endpoints must use HTTPS.')
   const { rows } = await db.query(
-    `UPDATE tokens t SET push_subscription=$1::jsonb
-     FROM queues q WHERE q.id=t.queue_id AND q.clinic_id=$2 AND q.date=CURRENT_DATE
-       AND t.id=$3 AND t.status='waiting'
-     RETURNING t.id`, [JSON.stringify(subscription), CLINIC_ID, req.params.id])
-  if (!rows[0]) throw new HttpError(404, 'Waiting ticket not found.')
+    `UPDATE tokens t SET push_subscription=$1::jsonb,call_alert_enabled=$2,call_alert_sent_at=NULL
+     FROM queues q WHERE q.id=t.queue_id AND q.clinic_id=$3 AND q.date=CURRENT_DATE
+       AND t.id=$4 AND t.status IN ('waiting','called')
+     RETURNING t.id,t.status`, [JSON.stringify(subscription), callAlertEnabled, CLINIC_ID, req.params.id])
+  if (!rows[0]) throw new HttpError(404, 'Active ticket not found.')
+  if (rows[0].status === 'called' && callAlertEnabled) {
+    sendCallAlert(rows[0].id).catch(error => console.error('Unable to send call-up alert:', error))
+  }
   res.json({ ok: true })
 }))
 
@@ -601,6 +609,10 @@ app.post('/api/staff/:action(next|skip|complete)', staff, route(async (req, res)
   })
   const queueId = await currentQueueId()
   if (queueId) await publishSnapshot(queueId, result.changed)
+  const calledTokenId = result.response.currentTokenId
+  if (calledTokenId && result.changed.includes(calledTokenId)) {
+    sendCallAlert(calledTokenId).catch(error => console.error('Unable to send call-up alert:', error))
+  }
   res.json(result.response)
 }))
 
@@ -666,10 +678,57 @@ async function sendLeaveAlerts() {
          WHERE id=$1 AND status='waiting' AND leave_alert_sent_at IS NULL`, [token.id])
     } catch (error) {
       if (error.statusCode === 404 || error.statusCode === 410) {
-        await db.query('UPDATE tokens SET push_subscription=NULL WHERE id=$1', [token.id])
+        await db.query(
+          'UPDATE tokens SET push_subscription=NULL,call_alert_enabled=FALSE WHERE id=$1',
+          [token.id])
       } else console.error('Unable to send leave-time alert:', error)
     }
   }
+}
+
+async function sendCallAlert(tokenId) {
+  if (!pushConfigured || sendingCallAlerts.has(tokenId)) return
+  sendingCallAlerts.add(tokenId)
+  try {
+    const { rows } = await db.query(
+      `SELECT number,push_subscription FROM tokens
+       WHERE id=$1 AND status='called' AND call_alert_enabled=TRUE
+         AND push_subscription IS NOT NULL AND call_alert_sent_at IS NULL`, [tokenId])
+    if (!rows[0]) return
+    try {
+      await webpush.sendNotification(rows[0].push_subscription, JSON.stringify({
+        title: 'It’s your turn!',
+        body: `Token #${rows[0].number} is being called. Please come to the front desk now.`,
+        url: '/',
+        tag: `clinic-queue-call-${tokenId}`
+      }))
+    } catch (error) {
+      if (error.statusCode === 404 || error.statusCode === 410) {
+        await db.query(
+          'UPDATE tokens SET push_subscription=NULL,call_alert_enabled=FALSE WHERE id=$1',
+          [tokenId])
+        return
+      }
+      console.error('Unable to send call-up alert:', error)
+      return
+    }
+    await db.query(
+      `UPDATE tokens SET call_alert_sent_at=now()
+       WHERE id=$1 AND status='called' AND call_alert_sent_at IS NULL`, [tokenId])
+  } finally {
+    sendingCallAlerts.delete(tokenId)
+  }
+}
+
+async function sendPendingCallAlerts() {
+  if (!pushConfigured) return
+  const queueId = await currentQueueId()
+  if (!queueId) return
+  const { rows } = await db.query(
+    `SELECT id FROM tokens WHERE queue_id=$1 AND status='called'
+       AND call_alert_enabled=TRUE AND push_subscription IS NOT NULL AND call_alert_sent_at IS NULL`,
+    [queueId])
+  await Promise.all(rows.map(token => sendCallAlert(token.id)))
 }
 
 async function refreshQueue() {
@@ -677,6 +736,7 @@ async function refreshQueue() {
   if (!queueId) return
   await publishSnapshot(queueId)
   await sendLeaveAlerts()
+  await sendPendingCallAlerts()
 }
 
 const dist = path.join(__dirname, '../client/dist')
