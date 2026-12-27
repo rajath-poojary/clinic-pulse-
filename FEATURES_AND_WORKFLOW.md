@@ -2,6 +2,13 @@
 
 Pulse is a live clinic queue with patient check-in, a PIN-protected staff console, and a token-only waiting-room display. Queue contents come from check-ins stored in PostgreSQL; the rush-hour simulator is the only feature that generates sample arrivals, and it runs locally in the browser without changing live data.
 
+## Recent feature updates
+
+- Removed the travel-time input and leave-time alert option from patient check-in. Patient notifications are specifically for when staff calls that patient's token.
+- Added a dismissible, ticket-specific **“It’s your turn!”** popup and optional browser push call alerts. Push can reach a supported device while the site is closed when HTTPS, browser permission, and VAPID settings are configured.
+- Kept **Finish visit** and **Call next patient** as separate staff actions, with stale-action checks and safe retry handling.
+- Added a Render deployment guide below. The code has not yet been deployed to Render, so a public app URL is not available.
+
 ## Patient experience
 
 - Check in with a name and optional phone number; receive a daily token and live status.
@@ -150,6 +157,31 @@ For laptop-only local testing on `http://localhost`, [start-local.ps1](./server/
 | `VAPID_PUBLIC_KEY` | unset | Public key for browser push |
 | `VAPID_PRIVATE_KEY` | unset | Secret key for browser push |
 | `VAPID_SUBJECT` | unset | Push service contact (`mailto:` or URL) |
+
+## Render deployment architecture
+
+Deploy the project as one Render **Web Service**, not a Static Site. The service builds the React/Vite frontend into `client/dist`; the Express server serves that frontend and handles the API and Socket.IO connections. Attach a Render PostgreSQL database and configure its internal connection URL as `DATABASE_URL`. PostgreSQL remains the shared source of truth, so phones, staff computers, and the waiting-room display must all use the same deployed HTTPS app URL to share live queue updates.
+
+Leave Render's repository root directory blank and use these commands:
+
+```text
+Build command: npm install --prefix client && npm install --prefix server && npm run build --prefix client
+Start command: npm start --prefix server
+```
+
+Configure these variables in the Render service environment:
+
+| Variable | Configuration |
+| --- | --- |
+| `NODE_ENV` | `production` |
+| `DATABASE_URL` | Render PostgreSQL internal connection URL |
+| `STAFF_PIN` | Strong, non-default staff PIN |
+| `CLINIC_TIMEZONE` | Clinic IANA timezone, such as `Asia/Kolkata` |
+| `VAPID_PUBLIC_KEY` | Optional; required for browser push |
+| `VAPID_PRIVATE_KEY` | Optional secret; required for browser push |
+| `VAPID_SUBJECT` | Optional push contact, such as `mailto:you@example.com` |
+
+Render supplies `PORT`. Keep the VAPID private key out of the repository and enter it only in Render's environment settings. For mobile background notifications, configure all three VAPID variables and use Render's HTTPS URL. The Render deployment itself must be created before that public URL exists.
 
 ## Tests
 
